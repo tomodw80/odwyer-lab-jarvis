@@ -14,6 +14,8 @@ These laws apply to every change. If a request conflicts with one, stop and say 
 5. Every tool has a permission tier, set in code, not by the model:
    READ (free), DRAFT (free, nothing leaves the machine), ACT (needs Tom's yes in this session), NEVER.
    NEVER tier: payments, deleting files permanently, changing security settings, entering passwords.
+   Any tool that sends data off the laptop, including fetching a URL (an address can carry data out),
+   is ACT at minimum.
 6. The kill switch (Ctrl+Alt+Esc and "Jarvis, stand down") must stop all mouse, keyboard and tool activity at once,
    from any state. A change that can break it is not finished.
 7. Third-party and uncensored brains are talk-only: no tools, no files, no memory writes, no private data.
