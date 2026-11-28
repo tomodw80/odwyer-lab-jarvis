@@ -1,27 +1,78 @@
 # Jarvis configuration
 # Copy to config.yaml and customise. config.yaml is gitignored.
-# No secrets here — API keys are stored in Windows Credential Manager
-# under service "jarvis" and referenced by name.
+# No secrets here: API keys are stored in Windows Credential Manager
+# under service "jarvis" and referenced by key_name.
+
+# Shape version (law 13). Older shapes are migrated automatically on load.
+config_version: 2
 
 # Where Jarvis keeps its data (must be outside the repo).
 # Default: %USERPROFILE%\JarvisData
 data_dir: "%USERPROFILE%\\JarvisData"
 
-# AI brains available to Jarvis.
-# Each entry: name, provider, model id, privacy tier (local | cloud).
-# Third-party / uncensored brains are talk-only: no tools, no files,
-# no memory writes, no private data (Law 7).
-brains: []
+# The brain shelf.
+#   provider:       ollama | anthropic | openai_compatible
+#   model:          exact model id; checked against the provider's live list at startup (law 3)
+#   key_name:       Credential Manager entry (service "jarvis"), or none
+#   allowed_tags:   privacy tags this brain may see (public, personal, work)
+#                   work is local-only: a cloud brain listing it is a config error (law 8)
+#   tools_allowed:  may this brain use tools?
+#   price_usd_per_mtok: list price per million tokens, for the spend meter
+#   max_tokens:     reply cap (thinking counts toward it on Claude, so don't set it low)
+#   effort:         anthropic only: low | medium | high | xhigh | max
+#   think:          ollama only: let the model think before answering
+#   fallback_model: ollama only: used if the main model won't fit in memory
+#   talk_only:      law 7 brains (third-party, uncensored): no tools, public content only.
+#                   openai_compatible brains are always talk-only.
+brains:
+  local:
+    provider: ollama
+    model: qwen3.5:9b
+    fallback_model: qwen3.5:4b
+    key_name: none
+    allowed_tags: [public, personal, work]
+    tools_allowed: true
+    think: false
+    price_usd_per_mtok: {in: 0, out: 0}
 
-# Privacy rules — which content tags may leave the machine.
-# work: always local-only, no config can change this (Law 8).
-# personal: local-only by default; list allowed cloud brains below.
+  cloud_fast:
+    provider: anthropic
+    model: claude-haiku-5-5
+    key_name: anthropic
+    allowed_tags: [public]
+    tools_allowed: true
+    effort: medium
+    max_tokens: 16000
+    # $0.10 / $0.50 for prompts up to 100K tokens ($0.50 / $2.50 above that)
+    price_usd_per_mtok: {in: 0.10, out: 0.50}
+
+  cloud_smart:
+    provider: anthropic
+    model: claude-opus-5-5
+    key_name: anthropic
+    allowed_tags: [public]
+    tools_allowed: true
+    effort: high
+    max_tokens: 16000
+    price_usd_per_mtok: {in: 4.00, out: 20.00}
+
+# Default brain when Tom doesn't name one. Must be local.
+boot_brain: local
+
+# Privacy rules: which content tags may leave the machine.
+# work: always local-only, no config can change this (law 8).
+# personal: local-only by default. A cloud brain gets personal content only if it is
+# listed here AND has personal in its allowed_tags.
 privacy:
   personal_allowed_cloud_brains: []
 
-# Spending guard-rail.
+# Spending guard-rail. Past this, cloud calls are refused and Jarvis answers locally.
 monthly_spend_limit_eur: 10
 
-# Anthropic key expiry date (not a secret — just a reminder).
+meter:
+  # USD -> EUR rate used to turn list prices into the euro meter. Update it now and then.
+  usd_to_eur: 0.86
+
+# Anthropic key expiry date (not a secret, just a reminder).
 # Preflight warns when it's within 7 days of expiring.
 anthropic_key_expires: "2027-02-26"
