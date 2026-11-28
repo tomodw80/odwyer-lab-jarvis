@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import sys
 
+from core.audit import AuditLog
 from core.brains import TAGS, load_shelf, verify_shelf
 from core.config import ConfigError, data_dir, load_config
 from core.meter import Meter, MeterError
@@ -48,6 +49,7 @@ def main(argv=None) -> int:
         cfg = load_config()
         shelf = load_shelf(cfg)
         meter = Meter(data_dir(cfg) / "meter.json", cfg.get("monthly_spend_limit_eur", 0))
+        audit = AuditLog(data_dir(cfg) / "audit")
     except ConfigError as exc:
         print(f"Config problem: {exc}")
         return 2
@@ -60,7 +62,7 @@ def main(argv=None) -> int:
         print(f"Stopping: the boot brain '{shelf.boot_brain}' is unavailable. What should I use?")
         return 3
 
-    answer = Router(shelf, statuses, meter).ask(args.question, args.tag, explicit=args.brain)
+    answer = Router(shelf, statuses, meter, audit=audit).ask(args.question, args.tag, explicit=args.brain)
     for note in answer.notes:
         print(f"[note] {note}")
     if answer.refusal:

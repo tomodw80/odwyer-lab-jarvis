@@ -86,6 +86,7 @@ class Receipt:
     seconds: float
     stop_reason: str = ""
     notes: list[str] = field(default_factory=list)
+    reply_id: str = ""  # the provider's own id for this reply: the receipt in the audit log
 
 
 # ---------------------------------------------------------------- shelf
@@ -393,6 +394,7 @@ def _send_ollama(brain, messages, system, status, http) -> Receipt:
         seconds=0.0,
         stop_reason=data.get("done_reason", ""),
         notes=notes,
+        reply_id=f"ollama:{data.get('created_at', '')}",
     )
 
 
@@ -462,6 +464,7 @@ def _send_anthropic(brain, messages, system, status, secret_getter) -> Receipt:
         seconds=0.0,
         stop_reason=resp.stop_reason or "",
         notes=notes,
+        reply_id=str(getattr(resp, "id", "") or ""),
     )
 
 
@@ -496,6 +499,7 @@ def _send_openai_compatible(brain, messages, system, http, secret_getter) -> Rec
         cost_eur=0.0,
         seconds=0.0,
         stop_reason=choice.get("finish_reason") or "",
+        reply_id=str(data.get("id") or ""),
     )
 
 

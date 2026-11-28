@@ -8,14 +8,20 @@ Order of decisions for every request:
   4. A brain whose model wasn't on the live list is unavailable, never swapped (law 3).
   5. Spend: past monthly_spend_limit_eur, cloud is refused and the local brain answers.
 The model never sees or influences any of this.
+
+Every call (and every refusal) is one line in the audit log, without message content (law 12).
+A call in flight runs under the kill switch, so "stand down" cancels it at once (law 6).
 """
 
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
 
+from core.audit import AuditError
 from core.brains import TAGS, Brain, BrainError, LiveStatus, Receipt, Shelf, load_persona, send
+from core.killswitch import StoodDown
 from core.meter import Meter, MeterError
 
 _CHOICE = re.compile(r"\buse (?:the )?([a-z][\w ]*?) brain\b", re.IGNORECASE)
@@ -42,11 +48,14 @@ def parse_choice(text: str) -> str | None:
 
 
 class Router:
-    def __init__(self, shelf: Shelf, statuses: dict[str, LiveStatus], meter: Meter, sender=send):
+    def __init__(self, shelf: Shelf, statuses: dict[str, LiveStatus], meter: Meter, sender=send,
+                 audit=None, switch=None):
         self.shelf = shelf
         self.statuses = statuses
         self.meter = meter
         self.sender = sender
+        self.audit = audit
+        self.switch = switch
 
     # -- rules ---------------------------------------------------------
 
@@ -110,21 +119,51 @@ class Router:
 
     # -- ask -----------------------------------------------------------
 
+    def _log(self, tag: str, brain: Brain | None, result: str, receipt: Receipt | None = None,
+             seconds: float = 0.0) -> None:
+        if self.audit is None:
+            return
+        try:
+            if receipt is not None:
+                self.audit.brain(brain=receipt.brain, model=receipt.model, tag=tag,
+                                 tokens_in=receipt.tokens_in, tokens_out=receipt.tokens_out,
+                                 cost_eur=receipt.cost_eur, cost_usd=receipt.cost_usd,
+                                 seconds=receipt.seconds, result=result,
+                                 receipt=receipt.reply_id or f"reply from {receipt.model}")
+            else:
+                # No reply, so no model id to report: never fill it in from config (law 2).
+                self.audit.brain(brain=brain.name if brain else None, model=None, tag=tag,
+                                 seconds=seconds, result=result)
+        except AuditError:
+            pass  # talk only; tool calls are the ones that fail closed
+
     def ask(self, text: str, tag: str, explicit: str | None = None, history: list[dict] | None = None) -> Answer:
         r = self.route(tag, text, explicit)
         if r.brain is None:
+            self._log(tag, None, "refused")
             return Answer(None, r.refusal, r.notes)
         messages = list(history or []) + [{"role": "user", "content": text}]
+        kwargs = dict(
+            system=load_persona(r.brain),
+            status=self.statuses.get(r.brain.name),
+            usd_to_eur=self.shelf.usd_to_eur,
+        )
+        started = time.perf_counter()
         try:
-            receipt = self.sender(
-                r.brain,
-                messages,
-                system=load_persona(r.brain),
-                status=self.statuses.get(r.brain.name),
-                usd_to_eur=self.shelf.usd_to_eur,
-            )
+            if self.switch is not None:
+                # Talking is allowed while stood down; only the call in flight is cancelled.
+                receipt = self.switch.run(lambda: self.sender(r.brain, messages, **kwargs),
+                                          name=f"brain-{r.brain.name}", allow_when_stopped=True)
+            else:
+                receipt = self.sender(r.brain, messages, **kwargs)
+        except StoodDown:
+            self._log(tag, r.brain, "cancelled", seconds=time.perf_counter() - started)
+            return Answer(None, f"Stopped: you told me to stand down, so I dropped {r.brain.name}'s answer.",
+                          r.notes)
         except BrainError as exc:
+            self._log(tag, r.brain, "error", seconds=time.perf_counter() - started)
             return Answer(None, f"{r.brain.name} couldn't answer: {exc}", r.notes)
         if receipt.cost_eur > 0:
             self.meter.add(receipt.cost_eur, r.brain.name)
+        self._log(tag, r.brain, "ok", receipt)
         return Answer(receipt, None, r.notes + receipt.notes)
