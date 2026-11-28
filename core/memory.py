@@ -25,7 +25,8 @@ How a question finds notes (recall):
 Forgetting: a captured note goes to the Recycle Bin (law 5: Jarvis never deletes permanently).
 Work notes are the exception Tom set in law 10: forgetting one, after his yes, deletes it
 permanently, and work notes older than 30 days are deleted permanently unless they say
-"pinned: true". Expiries are logged by note id and count only.
+"pinned: true". Age comes from the note's created: line, which Jarvis adds the first time he
+indexes a work note that has none, so editing a note never restarts its 30 days. Expiries are logged by note id and count only.
 Both indexes use secure_delete, and every work deletion ends with the work index's WAL emptied,
 so deleted work text isn't left behind in the database files.
 
@@ -540,6 +541,31 @@ class Vault:
                 out[p.relative_to(self.data_dir).as_posix()] = (p, work)
         return out
 
+    def _stamp_created(self, path: Path, when: datetime.datetime | None = None) -> bool:
+        """Give a work note its created: line the first time it's indexed, so editing it later
+        doesn't restart its 30 days. Notes that already have one are never touched."""
+        raw = path.read_bytes().decode("utf-8")
+        nl = "\r\n" if "\r\n" in raw else "\n"
+        bom = "﻿" if raw.startswith("﻿") else ""
+        text = raw[len(bom):]
+        meta, _ = _front_matter(text)
+        if "created" in meta:
+            return False
+        line = f"created: '{(when or self.clock()).isoformat(timespec='seconds')}'"
+        if text.startswith("---") and re.search(r"^---\s*$", text[3:], re.M):
+            first_end = text.index("\n") + 1
+            new = text[:first_end] + line + nl + text[first_end:]
+        else:
+            new = f"---{nl}{line}{nl}---{nl}" + text
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            tmp.write_bytes((bom + new).encode("utf-8"))
+            os.replace(tmp, path)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            return False  # falls back to the file's modified time; tried again next sync
+        return True
+
     def _index_note(self, note: Note, sha: str) -> tuple[int, int, int]:
         """(re)write one note's rows in the index its tag belongs to. Returns (note id, chunks, flagged)."""
         db = self._db_for_tag(note.tag)
@@ -593,6 +619,12 @@ class Vault:
             for rel, (path, in_work) in sorted(files.items()):
                 try:
                     note = read_note(path, rel, in_work)
+                    if note.tag == "work" and note.created is None:
+                        # Indexed before notes were stamped: its file time is the best age we have.
+                        when = (datetime.datetime.fromtimestamp(path.stat().st_mtime).astimezone()
+                                if rel in known else None)
+                        if self._stamp_created(path, when):
+                            note = read_note(path, rel, in_work)
                     data = path.read_bytes()
                 except (OSError, UnicodeDecodeError):
                     continue
@@ -765,7 +797,8 @@ class Vault:
     def expire_work(self) -> int:
         """Delete work notes older than 30 days, unless pinned. Logged by note id and count only.
 
-        Age comes from the note's created: line, or the file's modified time if it has none."""
+        Age comes from the note's created: line, which sync() adds the first time it indexes a
+        work note. The file's modified time is only used if that line couldn't be written."""
         with self._lock:
             cutoff = self.clock() - datetime.timedelta(days=WORK_EXPIRY_DAYS)
             db = self.work_db()

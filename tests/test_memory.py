@@ -490,3 +490,40 @@ def test_work_rows_in_the_old_single_index_move_across_on_first_start(tmp_path):
     v.close()
     assert MARKER.encode() not in _bytes_of(*_index_files(tmp_path)[2:])
     assert MARKER.encode() in (tmp_path / "work" / "memory.db").read_bytes()
+
+
+# ---------------------------------------------------------------- the expiry clock
+
+
+def test_a_work_note_without_created_gets_one_the_first_time_its_indexed(tmp_path):
+    p = write(tmp_path / "work" / "notes" / "visit.md", "# Visit\n\nlift engineer on site")
+    q = write(tmp_path / "work" / "notes" / "fm.md", "---\npinned: false\n---\n# FM\n\nfire door check")
+    dated = write(tmp_path / "work" / "notes" / "dated.md", "---\ncreated: '2026-11-20T09:00:00+00:00'\n---\n# D\n\nx")
+    before = dated.read_bytes()
+    stamp = NOW.isoformat(timespec="seconds")
+    v = Vault(tmp_path, FakeEmbedder(), clock=lambda: NOW)
+    v.sync()
+    assert p.read_text(encoding="utf-8").startswith(f"---\ncreated: '{stamp}'\n---\n# Visit")
+    assert q.read_text(encoding="utf-8").startswith(f"---\ncreated: '{stamp}'\npinned: false\n")
+    assert dated.read_bytes() == before  # already had one: left alone
+    stamped = p.read_bytes()
+    v.clock = lambda: NOW + datetime.timedelta(days=2)
+    v.sync()
+    assert p.read_bytes() == stamped  # stamped once, never again
+
+
+def test_editing_a_work_note_does_not_restart_its_30_days(tmp_path):
+    p = write(tmp_path / "work" / "notes" / "visit.md", "# Visit\n\nlift engineer on site")
+    v = Vault(tmp_path, FakeEmbedder(), clock=lambda: NOW)
+    v.sync()
+    v.clock = lambda: NOW + datetime.timedelta(days=29)
+    p.write_text(p.read_text(encoding="utf-8") + "\nengineer came back\n", encoding="utf-8")  # fresh mtime
+    assert v.sync().expired == 0
+    v.clock = lambda: NOW + datetime.timedelta(days=31)
+    assert v.sync().expired == 1 and not p.exists()
+
+
+def test_personal_notes_are_never_stamped(tmp_path):
+    p = write(tmp_path / "notes" / "mine.md", "# Mine\n\nno date here")
+    Vault(tmp_path, FakeEmbedder(), clock=lambda: NOW).sync()
+    assert p.read_text(encoding="utf-8") == "# Mine\n\nno date here"
