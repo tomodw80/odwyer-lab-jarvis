@@ -215,6 +215,49 @@ def main():
     p, f, w = check(ws_msg, ws_ok)
     passed += p; failed += f; warned += w
 
+    # Memory: memory.db opens, the embedding model is on disk, and a capture round trip works
+    # (written, found by the next search, forgotten, then not found). The round trip runs in a
+    # throwaway folder with the real model, so Tom's notes are never touched.
+    try:
+        import tempfile
+        from core import memory
+        from core.config import data_dir as resolve_data_dir, load_config as _load
+        cfg = _load(repo_dir / "config.yaml")
+        vault = memory.from_config(cfg)
+        notes, chunks = vault.counts()
+        vault.close()
+        p, f, w = check(f"memory.db opens ({notes} note(s), {chunks} chunk(s) indexed)", True)
+    except Exception as exc:
+        vault = None
+        p, f, w = check(f"memory.db opens ({type(exc).__name__}: {exc})", False)
+    passed += p; failed += f; warned += w
+
+    model_ok = vault is not None and vault.embedder.present()
+    model_name = vault.embedder.model_name if vault is not None else "?"
+    p, f, w = check(f"Embedding model {model_name} present in data_dir/models (CPU, in-process)"
+                    if model_ok else f"Embedding model {model_name} missing: run python -m core.memory download",
+                    model_ok)
+    passed += p; failed += f; warned += w
+
+    trip_ok, trip_msg = False, "skipped: no embedding model"
+    if model_ok:
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                v = memory.Vault(tmp, vault.embedder, min_score=vault.min_score,
+                                 recycler=lambda path: Path(path).unlink())
+                fact = "the preflight parrot is called Polly"
+                got = v.capture(fact, "personal")
+                found = [h.note_id for h in v.search("what is the preflight parrot called", ["personal"])]
+                v.forget(got.note_id, got.sha)
+                after = [h.note_id for h in v.search("what is the preflight parrot called", ["personal"])]
+                v.close()
+                trip_ok = got.note_id in found and got.note_id not in after
+                trip_msg = "remember, recall, forget, gone" if trip_ok else f"found {found}, after forget {after}"
+        except Exception as exc:
+            trip_msg = f"{type(exc).__name__}: {exc}"
+    p, f, w = check(f"Memory capture round trip: {trip_msg}", trip_ok)
+    passed += p; failed += f; warned += w
+
     # 6. keyring has an "anthropic" entry (warning only)
     keyring_ok = False
     try:
