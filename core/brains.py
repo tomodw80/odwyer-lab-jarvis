@@ -605,5 +605,8 @@ def ping(brain: Brain, status: LiveStatus) -> tuple[bool, str]:
         extra = ""
         if brain.fallback_model:
             extra = f"; fallback {brain.fallback_model} {'live' if status.fallback_ok else 'MISSING'}"
-        return True, f"{brain.name}: {brain.model} live on {brain.provider}{extra}"
+        # A configured fallback that isn't installed is a fail: it's what answers when the main
+        # model doesn't fit in memory, and it won't be there when needed.
+        ok = status.fallback_ok or not brain.fallback_model
+        return ok, f"{brain.name}: {brain.model} live on {brain.provider}{extra}"
     return False, f"{brain.name}: {status.reason}"

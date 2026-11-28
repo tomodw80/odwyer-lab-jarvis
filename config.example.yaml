@@ -21,13 +21,13 @@ data_dir: "%USERPROFILE%\\JarvisData"
 #   max_tokens:     reply cap (thinking counts toward it on Claude, so don't set it low)
 #   effort:         anthropic only: low | medium | high | xhigh | max
 #   think:          ollama only: let the model think before answering
-#   fallback_model: ollama only: used if the main model won't fit in memory
+#   fallback_model: ollama only: used if the main model won't fit in memory (preflight fails if it's missing)
 #   talk_only:      law 7 brains (third-party, uncensored): no tools, public content only.
 #                   openai_compatible brains are always talk-only.
 brains:
   local:
     provider: ollama
-    model: qwen3.5:9b
+    model: gemma4:12b
     fallback_model: qwen3.5:4b
     key_name: none
     allowed_tags: [public, personal, work]

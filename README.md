@@ -91,6 +91,15 @@ On this hardware neither model reused the cached persona once the question chang
 question re-reads the whole system prompt, so a shorter persona makes every reply faster.
 Writing speed is the bottleneck for long answers. Keep spoken replies short.
 
+**The local brain is `gemma4:12b`, with `qwen3.5:4b` as the fallback** (decided 2026-11-28, after
+`bench_tools.py` and `bench_invention.py`). It is slower than qwen3.5:9b, as the table shows, but it
+is the brain that answers. When gemma doesn't fit in memory, Ollama says so and Jarvis answers with
+qwen3.5:4b, and the reply's badge shows that it did. Preflight fails if either model is missing
+from `ollama list`.
+
+qwen3.5:9b with thinking on was not tested for invention: its 21-32 s replies are too slow for
+voice, whatever it would score.
+
 ## Project Structure
 
 ```

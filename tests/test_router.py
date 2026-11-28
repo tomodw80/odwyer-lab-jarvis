@@ -444,3 +444,22 @@ def test_release_unloads_only_this_brains_loaded_models():
     released = release(_brain(), http=httpx.Client(transport=httpx.MockTransport(handler)))
     assert released == ["qwen3.5:9b"]
     assert calls == [{"model": "qwen3.5:9b", "keep_alive": 0}]
+
+
+# ---------------------------------------------------------------- the local brain choice
+
+
+def test_example_config_local_brain_is_gemma_with_small_qwen_fallback():
+    # Decision 2026-11-28: gemma4:12b answers locally; qwen3.5:4b steps in when memory is short.
+    local = load_shelf(example_cfg()).get("local")
+    assert local.model == "gemma4:12b" and local.fallback_model == "qwen3.5:4b"
+    assert local.is_local and "work" in local.allowed_tags
+
+
+def test_ping_fails_when_configured_fallback_is_missing():
+    from core.brains import ping
+    brain = _brain(model="gemma4:12b", fallback_model="qwen3.5:4b")
+    ok, msg = ping(brain, LiveStatus(ok=True, fallback_ok=False))
+    assert not ok and "fallback qwen3.5:4b MISSING" in msg
+    ok, msg = ping(brain, LiveStatus(ok=True, fallback_ok=True))
+    assert ok and msg == "local: gemma4:12b live on ollama; fallback qwen3.5:4b live"
