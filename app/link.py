@@ -19,7 +19,7 @@ from PySide6.QtWebSockets import QWebSocket
 from core.config import REPO_DIR
 
 START_TIMEOUT_MS = 60_000  # the core checks every brain's live model list before it opens
-STOP_TIMEOUT_MS = 3_000
+STOP_TIMEOUT_MS = 8_000  # room for the core to release the local model (it allows itself 5 s)
 
 
 def core_python() -> str:

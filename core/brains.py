@@ -28,6 +28,9 @@ KEYRING_SERVICE = "jarvis"
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 REQUEST_TIMEOUT_S = 300
+# How long Ollama keeps a local model in memory after each request. While the app is open every
+# local call renews it; on Quit the app releases the model (keep_alive 0).
+KEEP_ALIVE = "30m"
 
 
 class BrainError(Exception):
@@ -386,13 +389,64 @@ def send(
 
 
 def _ollama_chat(http: httpx.Client, brain: Brain, model: str, msgs: list[dict]) -> httpx.Response:
-    body = {"model": model, "messages": msgs, "stream": False}
+    body = {"model": model, "messages": msgs, "stream": False, "keep_alive": KEEP_ALIVE}
     if brain.think is not None:
         body["think"] = brain.think
     try:
         return http.post(f"{_ollama_url(brain)}/api/chat", json=body)
     except httpx.HTTPError as exc:
         raise BrainError(f"Ollama isn't answering at {_ollama_url(brain)} ({type(exc).__name__}).")
+
+
+def warm_up(brain: Brain, status: LiveStatus | None = None, *, http: httpx.Client | None = None) -> str:
+    """Load a local model into memory without asking it anything. Returns the model id Ollama
+    reports as loaded (law 2), which is the fallback model if the main one didn't fit."""
+    if brain.provider != "ollama":
+        raise BrainError(f"{brain.name} isn't a local brain; there's nothing to warm up.")
+    if status is not None and not status.ok:
+        raise BrainError(f"{brain.name} is unavailable: {status.reason}")
+    http = http or httpx.Client(timeout=REQUEST_TIMEOUT_S)
+
+    def load(model: str) -> httpx.Response:
+        try:
+            return http.post(f"{_ollama_url(brain)}/api/generate", json={"model": model, "keep_alive": KEEP_ALIVE})
+        except httpx.HTTPError as exc:
+            raise BrainError(f"Ollama isn't answering at {_ollama_url(brain)} ({type(exc).__name__}).")
+
+    resp = load(brain.model)
+    if resp.status_code != 200:
+        err = _ollama_error(resp)
+        fallback_allowed = status.fallback_ok if status is not None else bool(brain.fallback_model)
+        if "memory" in err.lower() and brain.fallback_model and fallback_allowed:
+            resp = load(brain.fallback_model)
+        if resp.status_code != 200:
+            raise BrainError(f"Ollama couldn't load {brain.name}: {_ollama_error(resp)[:200]}")
+    model = resp.json().get("model")
+    if not model:
+        raise BrainError("Ollama's reply carried no model id; refusing to guess (law 2).")
+    return model
+
+
+def release(brain: Brain, *, http: httpx.Client | None = None) -> list[str]:
+    """Unload this brain's models (keep_alive 0), only the ones actually loaded. Returns their ids."""
+    if brain.provider != "ollama":
+        return []
+    http = http or httpx.Client(timeout=10)
+    try:
+        r = http.get(f"{_ollama_url(brain)}/api/ps")
+        r.raise_for_status()
+        loaded = {m.get("name") or m.get("model") for m in r.json().get("models", [])}
+    except (httpx.HTTPError, ValueError):
+        return []
+    mine = [m for m in (brain.model, brain.fallback_model) if m and _in_ollama_list(m, loaded)]
+    released = []
+    for model in mine:
+        try:
+            if http.post(f"{_ollama_url(brain)}/api/generate", json={"model": model, "keep_alive": 0}).status_code == 200:
+                released.append(model)
+        except httpx.HTTPError:
+            pass
+    return released
 
 
 def _ollama_error(resp: httpx.Response) -> str:

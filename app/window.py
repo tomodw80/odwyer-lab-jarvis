@@ -22,6 +22,7 @@ from core.brains import TAGS
 
 STATE_TEXT = {
     "starting": "Starting the core...",
+    "warming": "Warming up the local brain...",
     "idle": "Idle",
     "thinking": "Thinking...",
     "acting": "Acting...",

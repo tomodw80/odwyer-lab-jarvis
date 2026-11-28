@@ -161,5 +161,13 @@ class Controller(QObject):
             self.stopped = False
             self.notice.emit("Resumed.", "ok")
             self._set_state(self.state)
+        elif kind == "warmed":
+            if msg.get("ok"):
+                for item in msg.get("loaded") or []:
+                    self.notice.emit(f"{item.get('brain')} brain ready: {item.get('model')} "
+                                     f"(loaded in {float(item.get('seconds') or 0):.0f} s).", "info")
+            else:
+                self.notice.emit(f"Couldn't warm up the local brain ({msg.get('error')}). "
+                                 "The first local answer will be slow.", "warn")
         elif kind == "error":
             self.notice.emit(str(msg.get("text") or "The core reported an error."), "warn")

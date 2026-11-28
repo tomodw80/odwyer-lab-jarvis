@@ -17,7 +17,7 @@ AMBER = "#e2b562"
 RED = "#e0707a"
 
 STATE_COLOURS = {"idle": GREEN, "thinking": ACCENT, "acting": AMBER, "waiting": AMBER,
-                 "starting": MUTED, "offline": RED}
+                 "starting": MUTED, "warming": ACCENT, "offline": RED}
 
 TAG_COLOURS = {"public": GREEN, "personal": ACCENT, "work": AMBER}
 

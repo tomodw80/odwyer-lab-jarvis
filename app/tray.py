@@ -56,7 +56,7 @@ class Tray(QSystemTrayIcon):
     def _show_state(self, state: str, stopped: bool) -> None:
         if stopped or state == "offline":
             key = "stopped"
-        elif state in ("thinking", "acting", "waiting"):
+        elif state in ("thinking", "acting", "waiting", "warming"):
             key = "busy"
         else:
             key = "normal"

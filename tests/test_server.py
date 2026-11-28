@@ -320,3 +320,50 @@ def test_lost_window_stands_down(parts):
 
     run_server(core, scenario)
     assert core.switch.stopped
+
+
+# ---------------------------------------------------------------- warming the local brain
+
+
+def test_status_says_warming_while_the_local_brain_loads(parts):
+    core, sent, _ = parts
+    loaded = threading.Event()
+
+    def warm():
+        loaded.wait(2)
+        return [{"brain": "local", "model": "qwen3.5:9b", "seconds": 41.0}]
+
+    core.warm_job = warm
+
+    async def scenario():
+        task = asyncio.create_task(core.warm_up())
+        await asyncio.sleep(0.05)
+        assert core.state() == "warming"
+        assert of(sent, "status")[-1]["state"] == "warming"
+        loaded.set()
+        await asyncio.wait_for(task, 2)
+
+    asyncio.run(scenario())
+    assert core.state() == "idle" and of(sent, "status")[-1]["state"] == "idle"
+    (msg,) = of(sent, "warmed")
+    assert msg["ok"] and msg["loaded"][0]["model"] == "qwen3.5:9b"
+
+
+def test_failed_warm_up_is_reported_not_hidden(parts):
+    core, sent, _ = parts
+
+    def warm():
+        raise RuntimeError("Ollama isn't answering")
+
+    core.warm_job = warm
+    asyncio.run(core.warm_up())
+    (msg,) = of(sent, "warmed")
+    assert not msg["ok"] and "Ollama" in msg["error"] and core.state() == "idle"
+
+
+def test_release_runs_on_the_way_out(parts):
+    core, _, _ = parts
+    released = []
+    core.release_job = lambda: released.append(True) or ["qwen3.5:9b"]
+    asyncio.run(core.release())
+    assert released == [True]

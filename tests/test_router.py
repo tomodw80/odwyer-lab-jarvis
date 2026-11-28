@@ -387,3 +387,58 @@ def test_prefill_is_refused_before_sending():
     with pytest.raises(BrainError, match="prefill"):
         send(b, [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Sure"}],
              secret_getter=lambda name: "k" * 40)
+
+
+# ---------------------------------------------------------------- keeping the local brain warm
+
+
+def test_local_requests_keep_the_model_loaded_for_30_minutes():
+    seen = []
+    http = httpx.Client(transport=httpx.MockTransport(_ollama_ok(seen)))
+    send(_brain(), [{"role": "user", "content": "hi"}], status=LiveStatus(ok=True), http=http)
+    assert seen[0]["keep_alive"] == "30m"
+
+
+def test_warm_up_loads_the_model_without_asking_anything():
+    from core.brains import warm_up
+    seen = []
+
+    def handler(req):
+        body = json.loads(req.content)
+        seen.append((req.url.path, body))
+        return httpx.Response(200, json={"model": body["model"], "done": True, "done_reason": "load"})
+
+    model = warm_up(_brain(), LiveStatus(ok=True), http=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert model == "qwen3.5:9b"
+    path, body = seen[0]
+    assert path == "/api/generate" and body["keep_alive"] == "30m" and not body.get("prompt")
+
+
+def test_warm_up_falls_back_when_memory_is_short():
+    from core.brains import warm_up
+
+    def handler(req):
+        body = json.loads(req.content)
+        if body["model"] == "qwen3.5:9b":
+            return httpx.Response(500, json={"error": "model requires more system memory than is available"})
+        return httpx.Response(200, json={"model": body["model"], "done": True})
+
+    model = warm_up(_brain(), LiveStatus(ok=True, fallback_ok=True),
+                    http=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert model == "qwen3.5:4b"
+
+
+def test_release_unloads_only_this_brains_loaded_models():
+    from core.brains import release
+    calls = []
+
+    def handler(req):
+        if req.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": [{"name": "qwen3.5:9b"}, {"name": "someone-elses:7b"}]})
+        body = json.loads(req.content)
+        calls.append(body)
+        return httpx.Response(200, json={"model": body["model"], "done": True, "done_reason": "unload"})
+
+    released = release(_brain(), http=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert released == ["qwen3.5:9b"]
+    assert calls == [{"model": "qwen3.5:9b", "keep_alive": 0}]

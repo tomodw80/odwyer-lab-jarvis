@@ -66,6 +66,15 @@ def ui(qapp):
     win.close()
 
 
+def wait_for(condition, ms=2000):
+    """Let Qt run until condition() is true, up to ms. A fixed sleep races on a busy machine."""
+    for _ in range(ms // 20):
+        if condition():
+            return True
+        QTest.qWait(20)
+    return condition()
+
+
 def typed(win, text):
     win.input.setPlainText(text)
     win.send()
@@ -233,7 +242,9 @@ def _fill(link, win, n=30):
     win.show()
     for _ in range(n):
         link.message.emit(answer())
-    QTest.qWait(80)
+    bar = win.scroll.verticalScrollBar()
+    # Wait for Qt to lay the messages out (not a fixed sleep: that races on a busy machine).
+    assert wait_for(lambda: bar.maximum() > 0 and bar.value() == bar.maximum(), 2000)
 
 
 def test_new_messages_scroll_into_view(ui):
@@ -243,8 +254,8 @@ def test_new_messages_scroll_into_view(ui):
     assert bar.maximum() > 0 and bar.value() == bar.maximum()
     link.message.emit({"type": "resumed"})  # status lines too
     link.message.emit(card_msg("aaaa0001"))  # and cards
-    QTest.qWait(80)
-    assert bar.value() == bar.maximum()
+    grown = bar.maximum()
+    assert wait_for(lambda: bar.maximum() > grown - 1 and bar.value() == bar.maximum(), 2000)
     assert win.new_btn.isHidden()
 
 
@@ -258,8 +269,7 @@ def test_reading_older_messages_isnt_interrupted(ui):
     assert bar.value() == 0
     assert not win.new_btn.isHidden()
     win.new_btn.click()
-    QTest.qWait(80)
-    assert bar.value() == bar.maximum() and win.new_btn.isHidden()
+    assert wait_for(lambda: bar.value() == bar.maximum(), 2000) and win.new_btn.isHidden()
 
 
 def test_resumed_is_as_visible_as_stood_down_in_green(ui):
@@ -365,3 +375,12 @@ def test_long_bubbles_use_their_reading_width_and_short_ones_stay_small(ui):
     tom = [b for b in win.findChildren(Bubble) if b.objectName() == "bubble_tom"][-1]
     assert jarvis.width() >= 0.9 * jarvis.cap
     assert tom.width() < 0.25 * tom.cap
+
+
+def test_status_line_shows_warming(ui):
+    link, ctl, win, _ = ui
+    link.message.emit({"type": "status", "state": "warming", "stopped": False})
+    assert win.status_label.text() == "Warming up the local brain..."
+    link.message.emit({"type": "warmed", "ok": True,
+                       "loaded": [{"brain": "local", "model": "qwen3.5:9b", "seconds": 41.2}]})
+    assert "qwen3.5:9b" in win.last_item.text()

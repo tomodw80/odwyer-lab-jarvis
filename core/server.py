@@ -22,7 +22,7 @@ The app has a backstop on top: if we don't confirm a stand-down within 2 s, it e
 
 Messages, app -> core: hello, ask, stand_down, resume, selftest, approve, deny, meter, shutdown
 Messages, core -> app: ready, status, answer, refusal, approval, approvals_cleared, tool_result,
-                       stood_down, resumed, meter, error
+                       stood_down, resumed, meter, warmed, error
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ import hmac
 import json
 import sys
 import threading
+import time
 
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
@@ -70,6 +71,9 @@ class Core:
         self.history: list[tuple[str, dict]] = []  # (tag, message), memory only
         self.asking = False
         self.acting = 0
+        self.warming = False
+        self.warm_job = None  # blocking: load local models, return [{brain, model, seconds}]
+        self.release_job = None  # blocking: unload them again, return the model ids
         self.emit = _noop  # set by the server; must be safe to call from any thread
         switch.on_stand_down(self._on_stand_down)
 
@@ -80,6 +84,8 @@ class Core:
             return "acting"
         if self.asking:
             return "thinking"
+        if self.warming:
+            return "warming"
         if self.gate.pending():
             return "waiting"
         return "idle"
@@ -207,6 +213,32 @@ class Core:
         # confirmed is True only when the tool ran and handed back proof (law 1).
         return {"type": "tool_result", "id": approval_id, "tool": out.tool, "decision": out.decision,
                 "message": out.message, "receipt": out.receipt, "confirmed": out.confirmed}
+
+    # -- keeping the local brain warm --------------------------------------
+
+    async def warm_up(self) -> None:
+        """Load the local model now, so Tom's first question doesn't wait ~50 s for it."""
+        if self.warm_job is None:
+            return
+        self.warming = True
+        self.send_status()
+        try:
+            loaded = await asyncio.to_thread(self.warm_job)
+            msg = {"type": "warmed", "ok": True, "loaded": loaded}
+        except Exception as exc:  # noqa: BLE001 - tell Tom, the first question will just be slow
+            msg = {"type": "warmed", "ok": False, "error": f"{type(exc).__name__}: {exc}"[:240]}
+        finally:
+            self.warming = False
+        self.emit(msg)
+        self.send_status()
+
+    async def release(self) -> None:
+        """On the way out: let Ollama drop the local model from memory."""
+        if self.release_job is not None:
+            try:
+                await asyncio.wait_for(asyncio.to_thread(self.release_job), 5)
+            except Exception:  # noqa: BLE001 - it expires by itself after KEEP_ALIVE anyway
+                pass
 
     # -- the kill switch ---------------------------------------------------
 
@@ -342,7 +374,7 @@ class Server:
 def build():
     """Load config, check every brain against its live list, wire the gate and start the hotkey."""
     from core.audit import AuditLog
-    from core.brains import load_shelf, verify_shelf
+    from core.brains import load_shelf, release, verify_shelf, warm_up
     from core.config import data_dir, load_config
     from core.gate import Gate
     from core.killswitch import SWITCH, start_hotkey
@@ -362,7 +394,39 @@ def build():
     router = Router(shelf, statuses, meter, audit=audit, switch=SWITCH)
     brains = {name: {"ok": st.ok, "reason": st.reason, "boot": name == shelf.boot_brain}
               for name, st in statuses.items()}
-    return Core(router, gate, meter, SWITCH, audit=audit, hotkey=hotkey, brains=brains)
+    core = Core(router, gate, meter, SWITCH, audit=audit, hotkey=hotkey, brains=brains)
+    local = [b for b in shelf.brains.values() if b.is_local and statuses[b.name].ok]
+
+    def warm_job() -> list[dict]:
+        loaded = []
+        for b in local:
+            started = time.perf_counter()
+            model = warm_up(b, statuses[b.name])
+            seconds = round(time.perf_counter() - started, 1)
+            loaded.append({"brain": b.name, "model": model, "seconds": seconds})
+            _audit_brain(audit, b.name, model, "warm up", seconds)
+        return loaded
+
+    def release_job() -> list[str]:
+        out = []
+        for b in local:
+            for model in release(b):
+                out.append(model)
+                _audit_brain(audit, b.name, model, "released", 0.0)
+        return out
+
+    core.warm_job = warm_job if local else None
+    core.release_job = release_job if local else None
+    return core
+
+
+def _audit_brain(audit, brain: str, model: str, result: str, seconds: float) -> None:
+    """Warm-up and release are brain calls too, so they get an audit line (law 12)."""
+    try:
+        audit.brain(brain=brain, model=model, tag="public", seconds=seconds, result=result,
+                    receipt=f"ollama {result}: {model}")
+    except Exception:  # noqa: BLE001 - housekeeping, never blocks the brakes
+        pass
 
 
 def _watch_stdin(loop: asyncio.AbstractEventLoop, done: asyncio.Event) -> None:
@@ -385,10 +449,13 @@ async def _run(core: Core, token: str) -> int:
     sys.stdout.flush()
     threading.Thread(target=_watch_stdin, args=(asyncio.get_running_loop(), server.shutdown),
                      name="jarvis-core-stdin", daemon=True).start()
+    warming = asyncio.create_task(core.warm_up())
     await server.shutdown.wait()
     core.stand_down("app closed")
     if core.hotkey is not None:
         core.hotkey.stop()
+    warming.cancel()
+    await core.release()
     await server.close()
     return 0
 
