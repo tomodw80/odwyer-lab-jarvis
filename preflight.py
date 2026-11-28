@@ -67,7 +67,23 @@ def main():
     p, f, w = check("data_dir exists and is outside repo", data_dir_ok)
     passed += p; failed += f; warned += w
 
-    # 4. gitleaks finds nothing in tracked files
+    # 4. All .ps1 files are ASCII-only (Rule 18)
+    ps1_ok = True
+    for ps1 in repo_dir.glob("**/*.ps1"):
+        try:
+            raw = ps1.read_bytes()
+            for i, byte in enumerate(raw):
+                if byte > 127:
+                    line_num = raw[:i].count(b"\n") + 1
+                    print(f"       non-ASCII byte 0x{byte:02x} in {ps1.relative_to(repo_dir)}:{line_num}")
+                    ps1_ok = False
+                    break
+        except Exception:
+            ps1_ok = False
+    p, f, w = check("All .ps1 files are ASCII-only", ps1_ok)
+    passed += p; failed += f; warned += w
+
+    # 5. gitleaks finds nothing in tracked files
     gitleaks_ok = False
     # Check if there are any commits yet
     has_commits = subprocess.run(
