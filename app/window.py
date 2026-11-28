@@ -189,10 +189,9 @@ class MainWindow(QMainWindow):
         h.setSpacing(10)
         self.dot = QLabel("●")
         self.status_label = _label("", "status")
-        self.status_label.setWordWrap(False)
+        self.status_label.setWordWrap(True)  # a narrow window wraps the status, never clips it
         h.addWidget(self.dot)
-        h.addWidget(self.status_label)
-        h.addStretch(1)
+        h.addWidget(self.status_label, 1)
         self.badge = _label("no reply yet", "badge")
         self.badge.setWordWrap(False)
         self.badge.setToolTip("The brain that really answered, and the model id read from its reply.")
@@ -348,11 +347,12 @@ class MainWindow(QMainWindow):
     def show_status(self, state: str, stopped: bool) -> None:
         text = STATE_TEXT.get(state, state)
         if stopped and state != "offline":
-            text += "  ·  stood down, tools paused"
+            text += "  ·  stood down"
         colour = STATE_COLOURS.get(state, STATE_COLOURS["idle"])
         if stopped:
             colour = STATE_COLOURS["offline"]
         self.status_label.setText(text)
+        self.status_label.setToolTip("Stood down: tools are paused until you say \"resume\"." if stopped else "")
         self.dot.setStyleSheet(f"color: {colour};")
 
     def show_answer(self, msg: dict) -> None:

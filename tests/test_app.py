@@ -134,6 +134,8 @@ def test_stand_down_is_sent_and_confirmed(ui):
     QTest.qWait(controller_mod.ACK_MS + 200)
     assert not link.killed and ctl.stopped
     assert "stood down" in win.status_label.text()
+    assert win.status_label.wordWrap()  # a narrow window wraps it instead of cutting it off
+    assert "resume" in win.status_label.toolTip()
 
 
 def test_no_confirmation_means_the_core_is_ended(ui):

@@ -198,7 +198,7 @@ class Router:
                 receipt = self.sender(r.brain, messages, **kwargs)
         except StoodDown:
             self._log(tag, r.brain, "cancelled", seconds=time.perf_counter() - started)
-            return Answer(None, f"Stopped: you told me to stand down, so I dropped {r.brain.name}'s answer.",
+            return Answer(None, f"Stopped: you told me to stand down, so I dropped the {r.brain.name} brain's answer.",
                           r.notes)
         except BrainError as exc:
             self._log(tag, r.brain, "error", seconds=time.perf_counter() - started)

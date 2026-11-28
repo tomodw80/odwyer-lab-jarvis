@@ -205,6 +205,7 @@ def test_brain_call_in_flight_is_cancelled(tmp_path):
     ans = router.ask("hello", "personal")
     assert time.perf_counter() - started < 1.0
     assert ans.receipt is None and "stand down" in ans.refusal
+    assert "brain's answer" in ans.refusal and "local's" not in ans.refusal
     line = audit.read_day(__import__("datetime").date.today())[-1]
     assert line["kind"] == "brain" and line["result"] == "cancelled" and line["model"] is None
 
