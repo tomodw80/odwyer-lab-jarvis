@@ -13,7 +13,11 @@ from PySide6.QtWidgets import (
     QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from app.style import STATE_COLOURS, TAG_COLOURS, make_icon
+from PySide6.QtGui import QFont, QFontMetrics
+
+from app.style import (
+    BASE_PT, JARVIS_BUBBLE_CHARS, STATE_COLOURS, TAG_COLOURS, TOM_BUBBLE_CHARS, make_icon,
+)
 from core.brains import TAGS
 
 STATE_TEXT = {
@@ -41,6 +45,12 @@ def _label(text: str, name: str, selectable: bool = False) -> QLabel:
     return lab
 
 
+def _chars_wide(chars: int, fm: QFontMetrics | None = None) -> int:
+    """Pixel width of a line of `chars` average characters (plus the bubble's padding)."""
+    fm = fm or QFontMetrics(QFont("Segoe UI", BASE_PT))
+    return fm.averageCharWidth() * chars + 30
+
+
 class Bubble(QFrame):
     def __init__(self, who: str, text: str, meta: str = ""):
         super().__init__()
@@ -50,9 +60,24 @@ class Bubble(QFrame):
         lay.setSpacing(4)
         self.body = _label(text, "body", selectable=True)
         lay.addWidget(self.body)
+        lines = [text]
         if meta:
             self.meta = _label(meta, "meta", selectable=True)
             lay.addWidget(self.meta)
+            lines.append(meta)
+        # As wide as the text needs, up to a reading-width line, however wide the window is.
+        # (Qt's own guess for wrapped text is far too narrow, so we work it out.)
+        self.body.ensurePolished()  # measure in the font the stylesheet really gives it
+        fm = self.body.fontMetrics()
+        natural = max(fm.horizontalAdvance(ln) for chunk in lines for ln in chunk.splitlines() or [""]) + 30
+        self.cap = _chars_wide(TOM_BUBBLE_CHARS if who == "tom" else JARVIS_BUBBLE_CHARS, fm)
+        self._want = min(self.cap, natural)
+        self.setMaximumWidth(self.cap)
+
+    def sizeHint(self):  # noqa: N802 - Qt name
+        hint = super().sizeHint()
+        hint.setWidth(self._want)
+        return hint
 
 
 class ApprovalCard(QFrame):
@@ -222,6 +247,8 @@ class MainWindow(QMainWindow):
             self.tag.addItem(t, t)
             self.tag.setItemData(self.tag.count() - 1, TAG_HELP[t], Qt.ItemDataRole.ToolTipRole)
         self.tag.setCurrentIndex(TAGS.index("personal"))
+        self.tag.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.tag.setMinimumContentsLength(max(len(t) for t in TAGS) + 2)
         self.tag.currentIndexChanged.connect(self._tag_changed)
         c.addWidget(self.tag, 0, Qt.AlignmentFlag.AlignBottom)
         self.input = Composer()
@@ -253,11 +280,11 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         if align == "right":
             row.addStretch(1)
-            row.addWidget(widget, 4)
+            row.addWidget(widget)
         elif align == "center":
             row.addWidget(widget, 1)
         else:
-            row.addWidget(widget, 4)
+            row.addWidget(widget)
             row.addStretch(1)
         self.items.insertLayout(self.items.count() - 1, row)
         self.last_item = widget

@@ -301,3 +301,67 @@ def test_decided_cards_lose_their_buttons(ui):
     assert "Denied" in cards["c0000002"].state.text()
     assert "Expired" in cards["c0000003"].state.text()
     assert "stand down" in cards["c0000004"].state.text()
+
+
+# ---------------------------------------------------------------- look
+
+
+def _contrast(a, b):
+    def lum(hex_):
+        rgb = [int(hex_[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        lin = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+    hi, lo = sorted((lum(a), lum(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_base_font_is_bigger():
+    from app import style
+    assert style.BASE_PT >= 12
+    assert f'font-size: {style.BASE_PT}pt' in style.STYLE.split("}")[0]
+
+
+def test_spend_meter_bar_stands_out():
+    from app import style
+    assert _contrast(style.METER_FILL, style.METER_TRACK) >= 3.0  # the fill against its track
+    assert _contrast(style.METER_TRACK, style.PANEL) >= 1.5  # the track against the header
+    rule = style.STYLE.split("QProgressBar {")[1].split("}")[0]
+    assert "min-height: 8px" in rule
+
+
+def test_tag_picker_has_room(ui):
+    _, _, win, _ = ui
+    fm = win.tag.fontMetrics()
+    assert win.tag.minimumSizeHint().width() >= fm.horizontalAdvance("personal") + 2 * fm.averageCharWidth() + 20
+
+
+def test_message_bubbles_are_capped_on_a_wide_screen(ui):
+    from app.window import Bubble
+    link, _, win, _ = ui
+    win.resize(1900, 900)
+    win.show()
+    win.input.setPlainText("a fairly long question " * 30)
+    win.send()
+    link.message.emit(dict(answer(), text="a fairly long answer " * 40))
+    QTest.qWait(100)
+    tom = [b for b in win.findChildren(Bubble) if b.objectName() == "bubble_tom"][-1]
+    jarvis = [b for b in win.findChildren(Bubble) if b.objectName() == "bubble_jarvis"][-1]
+    chars = tom.body.fontMetrics().averageCharWidth()
+    assert tom.width() <= tom.cap <= 64 * chars + 40
+    assert jarvis.width() <= jarvis.cap <= 88 * chars + 40
+    assert tom.width() < win.width() * 0.45
+
+
+def test_long_bubbles_use_their_reading_width_and_short_ones_stay_small(ui):
+    from app.window import Bubble
+    link, _, win, _ = ui
+    win.resize(1900, 900)
+    win.show()
+    link.message.emit(dict(answer(), text="a fairly long answer " * 40))
+    win.input.setPlainText("hi")
+    win.send()
+    QTest.qWait(100)
+    jarvis = [b for b in win.findChildren(Bubble) if b.objectName() == "bubble_jarvis"][-1]
+    tom = [b for b in win.findChildren(Bubble) if b.objectName() == "bubble_tom"][-1]
+    assert jarvis.width() >= 0.9 * jarvis.cap
+    assert tom.width() < 0.25 * tom.cap
