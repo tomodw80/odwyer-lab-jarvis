@@ -1,0 +1,411 @@
+"""The core process: brains, gate and kill switch behind a local websocket.
+
+The desktop app starts this; you don't run it by hand:
+
+    python -m core.server
+
+How the app and the core find and trust each other:
+  1. The app makes a random session token and writes it to our stdin. It is never on a
+     command line, in a file, in a log or on screen (law 9).
+  2. We bind 127.0.0.1 only, on a port Windows picks, and print {"port": N} as the one and
+     only line on stdout.
+  3. A connection must send {"type": "hello", "token": ...} first. The token is compared in
+     constant time. A wrong token, a slow hello, or any browser (it sends an Origin header)
+     is turned away. One window at a time.
+  4. When our stdin closes (the app quit or crashed) we stand down and exit.
+
+The kill switch (law 6) lives here, because this is where tools and brain calls run:
+  - the Ctrl+Alt+Esc hotkey listener starts with this process, on its own thread
+  - {"type": "stand_down"} is acted on the moment it is read, never queued behind other work
+  - a lost window connection also stands down, since Tom can no longer see what's happening
+The app has a backstop on top: if we don't confirm a stand-down within 2 s, it ends this process.
+
+Messages, app -> core: hello, ask, stand_down, resume, selftest, approve, deny, meter, shutdown
+Messages, core -> app: ready, status, answer, refusal, approval, approvals_cleared, tool_result,
+                       stood_down, resumed, meter, error
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import sys
+import threading
+
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.exceptions import ConnectionClosed
+
+from core import selftest
+from core.brains import TAGS
+from core.killswitch import HOTKEY_LABEL, KillSwitch, heard
+from core.meter import MeterError
+
+HOST = "127.0.0.1"
+HELLO_SECONDS = 5
+MAX_MESSAGE_BYTES = 1 << 20
+HISTORY_TURNS = 20  # question + answer pairs kept in memory (never written to disk)
+SELFTEST_SLOW_SECONDS = 8
+# A history entry only goes into a request whose tag is at least as private as its own,
+# so a personal exchange never rides along with a public question to a cloud brain (law 8).
+_RANK = {"public": 0, "personal": 1, "work": 2}
+
+
+def _noop(_msg: dict) -> None:
+    pass
+
+
+class Core:
+    """Everything the window can ask of the core. Knows nothing about sockets, so tests drive it directly."""
+
+    def __init__(self, router, gate, meter, switch: KillSwitch, audit=None, hotkey=None,
+                 brains: dict | None = None):
+        self.router = router
+        self.gate = gate
+        self.meter = meter
+        self.switch = switch
+        self.audit = audit
+        self.hotkey = hotkey
+        self.brains = brains or {}
+        self.history: list[tuple[str, dict]] = []  # (tag, message), memory only
+        self.asking = False
+        self.acting = 0
+        self.emit = _noop  # set by the server; must be safe to call from any thread
+        switch.on_stand_down(self._on_stand_down)
+
+    # -- what the window sees ---------------------------------------------
+
+    def state(self) -> str:
+        if self.acting:
+            return "acting"
+        if self.asking:
+            return "thinking"
+        if self.gate.pending():
+            return "waiting"
+        return "idle"
+
+    def send_status(self) -> None:
+        self.emit({"type": "status", "state": self.state(), "stopped": self.switch.stopped})
+
+    def meter_message(self) -> dict:
+        try:
+            return {"type": "meter", "spent": round(self.meter.spent(), 4), "limit": self.meter.limit_eur}
+        except MeterError as exc:
+            return {"type": "meter", "spent": None, "limit": self.meter.limit_eur, "error": str(exc)}
+
+    def ready_message(self) -> dict:
+        hk = self.hotkey
+        return {
+            "type": "ready",
+            "hotkey": {"ok": bool(hk and hk.registered), "label": HOTKEY_LABEL,
+                       "error": (hk.error if hk else "the hotkey listener wasn't started")},
+            "stopped": self.switch.stopped,
+            "brains": self.brains,
+        }
+
+    # -- dispatch ----------------------------------------------------------
+
+    async def handle(self, msg: dict) -> None:
+        kind = msg.get("type")
+        try:
+            if kind == "ask":
+                await self.ask(str(msg.get("text") or ""), str(msg.get("tag") or ""), msg.get("id"))
+            elif kind == "stand_down":
+                self.stand_down(str(msg.get("source") or "app"))
+            elif kind == "resume":
+                self.resume()
+            elif kind == "selftest":
+                await self.selftest(bool(msg.get("slow")), str(msg.get("tag") or "personal"))
+            elif kind in ("approve", "deny"):
+                await self.decide(str(msg.get("id") or ""), kind == "approve")
+            elif kind == "meter":
+                self.emit(self.meter_message())
+            else:
+                self.emit({"type": "error", "text": f"The core doesn't know the message type {kind!r}."})
+        except Exception as exc:  # noqa: BLE001 - one bad message must never take the core down
+            self.emit({"type": "error", "text": f"The core hit {type(exc).__name__} handling '{kind}'."})
+            self.send_status()
+
+    # -- talking -----------------------------------------------------------
+
+    def history_for(self, tag: str) -> list[dict]:
+        rank = _RANK[tag]
+        picked = [m for t, m in self.history if _RANK[t] <= rank]
+        return picked[-2 * HISTORY_TURNS:]
+
+    def _remember(self, tag: str, question: str, reply: str) -> None:
+        self.history += [(tag, {"role": "user", "content": question}),
+                         (tag, {"role": "assistant", "content": reply})]
+        self.history = self.history[-6 * HISTORY_TURNS:]
+
+    async def ask(self, text: str, tag: str, ask_id=None) -> None:
+        if tag not in TAGS:
+            self.emit({"type": "error", "text": f"Privacy tag must be one of {', '.join(TAGS)}."})
+            return
+        # The window catches these first; this is belt and braces (only ever Tom's own words).
+        said = heard(text)
+        if said == "stand_down":
+            self.stand_down("typed")
+            return
+        if said == "resume":
+            self.resume()
+            return
+        if self.asking:
+            self.emit({"type": "refusal", "id": ask_id, "notes": [],
+                       "text": "I'm still answering your last message. Say \"stand down\" to drop it."})
+            return
+        self.asking = True
+        self.send_status()
+        try:
+            answer = await asyncio.to_thread(self.router.ask, text, tag, None, self.history_for(tag))
+        finally:
+            self.asking = False
+        if answer.refusal or answer.receipt is None:
+            self.emit({"type": "refusal", "id": ask_id, "text": answer.refusal or "No answer.",
+                       "notes": list(answer.notes)})
+        else:
+            rc = answer.receipt
+            self._remember(tag, text, rc.text)
+            # brain and model come from the receipt, and the model id is the one in the reply (law 2).
+            self.emit({"type": "answer", "id": ask_id, "text": rc.text, "brain": rc.brain,
+                       "model": rc.model, "tokens_in": rc.tokens_in, "tokens_out": rc.tokens_out,
+                       "cost_eur": rc.cost_eur, "seconds": rc.seconds, "notes": list(answer.notes)})
+        self.emit(self.meter_message())
+        self.send_status()
+
+    # -- tools -------------------------------------------------------------
+
+    async def selftest(self, slow: bool, tag: str) -> None:
+        if tag not in TAGS:
+            tag = "personal"
+        args = {"seconds": SELFTEST_SLOW_SECONDS if slow else 0}
+        out = await asyncio.to_thread(self.gate.call, selftest.NAME, args, tag=tag)
+        if out.decision == "asked" and out.approval is not None:
+            a = out.approval
+            self.emit({"type": "approval", "id": a.id, "tool": a.tool, "tier": "ACT",
+                       "action": a.plan.action, "target": a.plan.target, "data": a.plan.data,
+                       "seconds": self.gate.approval_seconds})
+        else:
+            self.emit(self._tool_result(out, None))
+        self.send_status()
+
+    async def decide(self, approval_id: str, approve: bool) -> None:
+        if approve:
+            self.acting += 1
+            self.send_status()
+            try:
+                out = await asyncio.to_thread(self.gate.approve, approval_id)
+            finally:
+                self.acting -= 1
+        else:
+            out = await asyncio.to_thread(self.gate.deny, approval_id)
+        self.emit(self._tool_result(out, approval_id))
+        self.send_status()
+
+    @staticmethod
+    def _tool_result(out, approval_id) -> dict:
+        # confirmed is True only when the tool ran and handed back proof (law 1).
+        return {"type": "tool_result", "id": approval_id, "tool": out.tool, "decision": out.decision,
+                "message": out.message, "receipt": out.receipt, "confirmed": out.confirmed}
+
+    # -- the kill switch ---------------------------------------------------
+
+    def stand_down(self, source: str = "app") -> None:
+        self.switch.stand_down(f"stand down ({source})", source=source)
+
+    def _on_stand_down(self) -> None:
+        """Runs on whichever thread pulled the switch, the hotkey thread included."""
+        self.emit({"type": "stood_down", "reason": self.switch.last_reason})
+        self.emit({"type": "approvals_cleared"})
+        self.send_status()
+
+    def resume(self) -> None:
+        self.switch.resume(source="tom")
+        self.emit({"type": "resumed"})
+        self.send_status()
+
+    def note(self, action: str, **fields) -> None:
+        if self.audit is None:
+            return
+        try:
+            self.audit.write("app", action=action, **fields)
+        except Exception:  # noqa: BLE001 - connection bookkeeping only
+            pass
+
+
+class Server:
+    """The websocket in front of Core. 127.0.0.1 only, one token-checked window at a time."""
+
+    def __init__(self, core: Core, token: str):
+        if len(token) < 32:
+            raise ValueError("the session token is too short")
+        self.core = core
+        self._token = token.encode()
+        self._server = None
+        self.client: ServerConnection | None = None
+        self.shutdown = asyncio.Event()
+
+    async def start(self, port: int = 0) -> int:
+        # origins=[None]: only clients that send no Origin header, so no web page can connect.
+        self._server = await serve(self._handler, HOST, port, origins=[None], max_size=MAX_MESSAGE_BYTES)
+        return self._server.sockets[0].getsockname()[1]
+
+    @property
+    def addresses(self) -> list:
+        return [s.getsockname() for s in self._server.sockets] if self._server else []
+
+    async def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+
+    async def _authenticated(self, ws: ServerConnection) -> bool:
+        try:
+            msg = json.loads(await asyncio.wait_for(ws.recv(), HELLO_SECONDS))
+        except (asyncio.TimeoutError, ConnectionClosed, ValueError, TypeError):
+            return False
+        if not isinstance(msg, dict) or msg.get("type") != "hello":
+            return False
+        return hmac.compare_digest(str(msg.get("token") or "").encode(), self._token)
+
+    async def _handler(self, ws: ServerConnection) -> None:
+        if self.client is not None:
+            await ws.close(1013, "Jarvis already has a window connected")
+            return
+        if not await self._authenticated(ws):
+            self.core.note("connection_refused", reason="bad or missing session token")
+            await ws.close(1008, "bad session token")
+            return
+        if self.client is not None:  # another window got in while this one was saying hello
+            await ws.close(1013, "Jarvis already has a window connected")
+            return
+        self.client = ws
+        self.core.note("window_connected")
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+
+        def emit(msg: dict) -> None:
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, msg)
+            except RuntimeError:  # loop already closed: nobody left to tell
+                pass
+
+        async def pump() -> None:
+            while True:
+                msg = await queue.get()
+                try:
+                    await ws.send(json.dumps(msg))
+                except ConnectionClosed:
+                    return
+
+        self.core.emit = emit
+        pump_task = asyncio.create_task(pump())
+        emit(self.core.ready_message())
+        emit(self.core.meter_message())
+        self.core.send_status()
+        tasks: set = set()
+        try:
+            async for raw in ws:
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                kind = msg.get("type")
+                if kind == "stand_down":  # straight away, never behind other work
+                    self.core.stand_down(str(msg.get("source") or "app"))
+                elif kind == "shutdown":
+                    self.shutdown.set()
+                    break
+                else:
+                    task = asyncio.create_task(self.core.handle(msg))
+                    tasks.add(task)
+                    task.add_done_callback(tasks.discard)
+        except ConnectionClosed:
+            pass
+        finally:
+            self.client = None
+            if not self.shutdown.is_set():
+                self.core.stand_down("window disconnected")
+            # Let the last messages (stood_down) go out if the socket is still open, then stop.
+            await asyncio.sleep(0.05)
+            self.core.emit = _noop
+            pump_task.cancel()
+            self.core.note("window_disconnected")
+
+
+# ---------------------------------------------------------------- process entry
+
+
+def build():
+    """Load config, check every brain against its live list, wire the gate and start the hotkey."""
+    from core.audit import AuditLog
+    from core.brains import load_shelf, verify_shelf
+    from core.config import data_dir, load_config
+    from core.gate import Gate
+    from core.killswitch import SWITCH, start_hotkey
+    from core.meter import Meter
+    from core.router import Router
+
+    cfg = load_config()
+    ddir = data_dir(cfg)
+    audit = AuditLog(ddir / "audit")
+    SWITCH.audit = audit
+    hotkey = start_hotkey(SWITCH)  # first, so the brakes work while the brains are being checked
+    shelf = load_shelf(cfg)
+    meter = Meter(ddir / "meter.json", cfg.get("monthly_spend_limit_eur", 0))
+    statuses = verify_shelf(shelf)
+    gate = Gate(audit, switch=SWITCH)
+    selftest.register(gate, ddir / "selftest", SWITCH)
+    router = Router(shelf, statuses, meter, audit=audit, switch=SWITCH)
+    brains = {name: {"ok": st.ok, "reason": st.reason, "boot": name == shelf.boot_brain}
+              for name, st in statuses.items()}
+    return Core(router, gate, meter, SWITCH, audit=audit, hotkey=hotkey, brains=brains)
+
+
+def _watch_stdin(loop: asyncio.AbstractEventLoop, done: asyncio.Event) -> None:
+    """The app holds our stdin open. When it closes, the app is gone, so we go too."""
+    try:
+        while sys.stdin.read(4096):
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        loop.call_soon_threadsafe(done.set)
+    except RuntimeError:
+        pass
+
+
+async def _run(core: Core, token: str) -> int:
+    server = Server(core, token)
+    port = await server.start()
+    sys.stdout.write(json.dumps({"port": port}) + "\n")
+    sys.stdout.flush()
+    threading.Thread(target=_watch_stdin, args=(asyncio.get_running_loop(), server.shutdown),
+                     name="jarvis-core-stdin", daemon=True).start()
+    await server.shutdown.wait()
+    core.stand_down("app closed")
+    if core.hotkey is not None:
+        core.hotkey.stop()
+    await server.close()
+    return 0
+
+
+def main() -> int:
+    token = (sys.stdin.readline() or "").strip()
+    if len(token) < 32:
+        print("core.server: no session token on stdin. Start Jarvis with scripts\\run-jarvis.ps1.",
+              file=sys.stderr)
+        return 2
+    try:
+        core = build()
+    except Exception as exc:  # noqa: BLE001 - tell the app why, in one line
+        print(f"core.server: couldn't start: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 3
+    return asyncio.run(_run(core, token))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -64,6 +64,8 @@ class GateError(Exception):
 # Names are "<skill>.<tool>". A tool not listed here can't be registered and never runs.
 # Skills (MCP servers) don't get to say their own tier: this table does.
 TIER_TABLE: MappingProxyType = MappingProxyType({
+    # A harmless ACT tool for testing the confirmation card end to end (core/selftest.py).
+    "selftest.write_note": Spec(Tier.ACT),
     # Skills add their tools here as they are built, e.g.
     # "email.read":   Spec(Tier.READ, source="email"),
     # "email.draft":  Spec(Tier.DRAFT),
