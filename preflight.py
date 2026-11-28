@@ -144,6 +144,49 @@ def main():
         p, f, w = check(f"Brain shelf loads ({type(exc).__name__}: {exc})", False)
         passed += p; failed += f; warned += w
 
+    # 5c. The brakes: gate loaded, audit folder writable, kill switch hotkey registered (laws 5, 6, 12)
+    audit = None
+    try:
+        sys.path.insert(0, str(repo_dir))
+        from core.audit import AuditLog
+        from core.config import data_dir as resolve_data_dir, load_config
+        from core.gate import TIER_TABLE, Gate, Tier
+        from core.killswitch import HOTKEY_LABEL, HotkeyListener, KillSwitch
+
+        audit = AuditLog(resolve_data_dir(load_config(repo_dir / "config.yaml")) / "audit")
+        gate = Gate(audit, switch=KillSwitch(releaser=lambda skip=frozenset(): 0))
+        samples = ["payments.send", "files.delete_permanent", "windows.security_settings",
+                   "browser.enter_password"]
+        never_ok = all(gate.tier_of(s) is Tier.NEVER for s in samples)
+        p, f, w = check(f"Gate loaded: {len(TIER_TABLE)} tool(s) in the tier table, NEVER rules active", never_ok)
+    except Exception as exc:
+        p, f, w = check(f"Gate loaded ({type(exc).__name__}: {exc})", False)
+    passed += p; failed += f; warned += w
+
+    audit_ok, audit_msg = False, "no data_dir"
+    if audit is not None:
+        try:
+            audit.probe()
+            audit_ok, audit_msg = True, str(audit.folder)
+        except Exception as exc:
+            audit_msg = str(exc)
+    p, f, w = check(f"Audit folder writable ({audit_msg})", audit_ok)
+    passed += p; failed += f; warned += w
+    if audit_ok:
+        chain_ok, chain_msg = audit.verify_day(datetime.date.today())
+        p, f, w = check(f"Today's audit log hash chain: {chain_msg}", chain_ok, warn_only=True)
+        passed += p; failed += f; warned += w
+
+    try:
+        listener = HotkeyListener(KillSwitch(releaser=lambda skip=frozenset(): 0))
+        hk_ok = listener.start()
+        listener.stop()
+        hk_msg = f"Kill switch hotkey {HOTKEY_LABEL} registered" if hk_ok else f"Kill switch hotkey: {listener.error}"
+    except Exception as exc:
+        hk_ok, hk_msg = False, f"Kill switch hotkey ({type(exc).__name__}: {exc})"
+    p, f, w = check(hk_msg, hk_ok)
+    passed += p; failed += f; warned += w
+
     # 6. keyring has an "anthropic" entry (warning only)
     keyring_ok = False
     try:
