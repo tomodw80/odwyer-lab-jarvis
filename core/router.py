@@ -25,6 +25,9 @@ from core.killswitch import StoodDown
 from core.meter import Meter, MeterError
 
 _CHOICE = re.compile(r"\buse (?:the )?([a-z][\w ]*?) brain\b", re.IGNORECASE)
+# The same phrase plus the little words that join it to the question ("to", "for this:", ", ").
+_CHOICE_PHRASE = re.compile(_CHOICE.pattern + r"(?:\s+(?:for this|to|for|and|please)\b)?\s*[:,;.\-]*\s*",
+                            re.IGNORECASE)
 
 
 @dataclass
@@ -39,6 +42,23 @@ class Answer:
     receipt: Receipt | None
     refusal: str | None = None
     notes: list[str] = field(default_factory=list)
+    question: str | None = None  # what the brain was actually sent, routing words removed
+
+
+def strip_choice(text: str) -> str:
+    """Take "use the fast brain" out of Tom's words: that's for the router, not the brain.
+
+    The brain is told which brain it is in the system prompt instead. If nothing would be left,
+    the words go through unchanged.
+    """
+    text = text or ""
+    m = _CHOICE_PHRASE.search(text)
+    if not m:
+        return text
+    before, after = text[:m.start()], text[m.end():]
+    out = before + after if after.strip() else before.rstrip(" ,;:-")
+    out = re.sub(r"[ \t]{2,}", " ", out).strip()
+    return out or text
 
 
 def parse_choice(text: str) -> str | None:
@@ -142,7 +162,8 @@ class Router:
         if r.brain is None:
             self._log(tag, None, "refused")
             return Answer(None, r.refusal, r.notes)
-        messages = list(history or []) + [{"role": "user", "content": text}]
+        question = strip_choice(text)
+        messages = list(history or []) + [{"role": "user", "content": question}]
         kwargs = dict(
             system=load_persona(r.brain),
             status=self.statuses.get(r.brain.name),
@@ -166,4 +187,4 @@ class Router:
         if receipt.cost_eur > 0:
             self.meter.add(receipt.cost_eur, r.brain.name)
         self._log(tag, r.brain, "ok", receipt)
-        return Answer(receipt, None, r.notes + receipt.notes)
+        return Answer(receipt, None, r.notes + receipt.notes, question)

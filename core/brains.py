@@ -320,10 +320,21 @@ def clock_line(now: datetime | None = None) -> str:
             + (f" ({zone})" if zone else "") + ".")
 
 
-def with_clock(system: str | None, now: datetime | None = None) -> str:
-    """The persona first (so it stays a stable prefix), the clock line after it."""
-    line = clock_line(now)
-    return f"{system.rstrip()}\n\n{line}" if system else line
+def brain_line(brain: Brain, model: str) -> str:
+    """Tell the brain which brain it is, so it never argues with the router about it."""
+    return (f"You are answering as the {brain.name} brain, model {model}. Jarvis's router chose this "
+            f"brain for this message before it reached you; that is already done, so never say you "
+            f"can't switch or swap brains.")
+
+
+def with_clock(system: str | None, now: datetime | None = None, brain: Brain | None = None,
+               model: str | None = None) -> str:
+    """The persona first (so it stays a stable prefix), then the clock and which brain is answering."""
+    lines = [clock_line(now)]
+    if brain is not None:
+        lines.append(brain_line(brain, model or brain.model))
+    tail = "\n".join(lines)
+    return f"{system.rstrip()}\n\n{tail}" if system else tail
 
 
 # ---------------------------------------------------------------- send (one function, all providers)
@@ -348,17 +359,23 @@ def send(
     """Send a conversation to one brain and return a receipt.
 
     Every call gets the current local date, time and weekday added to the system prompt
-    (now= overrides the system clock, for tests).
+    (now= overrides the system clock, for tests), and a line naming the brain and model id
+    the router chose.
 
     messages: [{"role": "user" | "assistant", "content": str}, ...]
     status:   result of verify(); a brain that failed verification is never called.
     """
     if status is not None and not status.ok:
         raise BrainError(f"{brain.name} is unavailable: {status.reason}")
-    system = with_clock(system, now)
+    persona = system
+
+    def system_for(model: str) -> str:
+        return with_clock(persona, now, brain, model)
+
+    system = system_for(brain.model)
     started = time.perf_counter()
     if brain.provider == "ollama":
-        r = _send_ollama(brain, messages, system, status, http)
+        r = _send_ollama(brain, messages, system, status, http, system_for)
     elif brain.provider == "anthropic":
         r = _send_anthropic(brain, messages, system, status, secret_getter)
     else:
@@ -385,7 +402,7 @@ def _ollama_error(resp: httpx.Response) -> str:
         return resp.text
 
 
-def _send_ollama(brain, messages, system, status, http) -> Receipt:
+def _send_ollama(brain, messages, system, status, http, system_for=None) -> Receipt:
     http = http or httpx.Client(timeout=REQUEST_TIMEOUT_S)
     msgs = ([{"role": "system", "content": system}] if system else []) + list(messages)
     notes = []
@@ -397,6 +414,8 @@ def _send_ollama(brain, messages, system, status, http) -> Receipt:
             notes.append(
                 f"{brain.model} didn't fit in memory; fell back to {brain.fallback_model} (configured)."
             )
+            if system_for is not None:  # the brain is told the model really answering
+                msgs = [{"role": "system", "content": system_for(brain.fallback_model)}] + list(messages)
             resp = _ollama_chat(http, brain, brain.fallback_model, msgs)
             if resp.status_code != 200:
                 raise BrainError(f"Ollama error: {_ollama_error(resp)[:200]}")

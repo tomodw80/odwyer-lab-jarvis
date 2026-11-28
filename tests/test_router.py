@@ -7,10 +7,12 @@ import httpx
 import pytest
 import yaml
 
-from core.brains import Brain, BrainError, LiveStatus, Receipt, clock_line, load_shelf, send, verify
+from core.brains import (
+    REPO_DIR as BRAINS_REPO, Brain, BrainError, LiveStatus, Receipt, clock_line, load_shelf, send, verify,
+)
 from core.config import REPO_DIR, ConfigError, migrate
 from core.meter import Meter, month_key
-from core.router import Router, parse_choice
+from core.router import Router, parse_choice, strip_choice
 
 
 def example_cfg(**overrides):
@@ -207,6 +209,31 @@ def test_v1_config_migrates():
     assert cfg["boot_brain"] == "l" and "work" in cfg["brains"]["l"]["allowed_tags"]
 
 
+def test_routing_words_never_reach_the_brain(tmp_path):
+    router, _, sender = make_router(tmp_path)
+    answer = router.ask("use the fast brain: What's the capital of France?", "public")
+    name, messages = sender.calls[-1]
+    assert name == "cloud_fast"
+    assert messages[-1]["content"] == "What's the capital of France?"
+    assert answer.question == "What's the capital of France?"
+
+
+def test_plain_question_goes_through_untouched(tmp_path):
+    router, _, sender = make_router(tmp_path)
+    router.ask("What brain should I use for maths?", "public")
+    assert sender.calls[-1][1][-1]["content"] == "What brain should I use for maths?"
+
+
+def test_strip_choice():
+    assert strip_choice("use the fast brain: What's the capital of France?") == "What's the capital of France?"
+    assert strip_choice("Use the smart brain, explain tides") == "explain tides"
+    assert strip_choice("Can you use the smart brain to explain tides?") == "Can you explain tides?"
+    assert strip_choice("Jarvis, use the smart brain for this: 2+2?") == "Jarvis, 2+2?"
+    assert strip_choice("explain tides, use the smart brain") == "explain tides"
+    assert strip_choice("use the smart brain") == "use the smart brain"  # nothing left: keep it
+    assert strip_choice("what's the weather") == "what's the weather"
+
+
 def test_parse_choice():
     assert parse_choice("Jarvis, use the smart brain for this") == "smart"
     assert parse_choice("what's the weather") is None
@@ -264,6 +291,44 @@ def test_every_brain_call_gets_the_local_clock():
     assert system["role"] == "system"
     assert system["content"].startswith("persona")
     assert "Saturday 28 November 2026, 12:00" in system["content"]
+
+
+def _ollama_ok(seen, model="qwen3.5:9b"):
+    def handler(req):
+        body = json.loads(req.content)
+        seen.append(body)
+        if body["model"] == "qwen3.5:9b" and model != "qwen3.5:9b":
+            return httpx.Response(500, json={"error": "model requires more system memory than is available"})
+        return httpx.Response(200, json={
+            "model": body["model"], "message": {"content": "hi"},
+            "prompt_eval_count": 3, "eval_count": 2, "done_reason": "stop"})
+    return handler
+
+
+def test_every_call_names_the_brain_and_model_the_router_chose():
+    seen = []
+    http = httpx.Client(transport=httpx.MockTransport(_ollama_ok(seen)))
+    send(_brain(), [{"role": "user", "content": "hi"}], system="persona", status=LiveStatus(ok=True), http=http)
+    system = seen[0]["messages"][0]["content"]
+    assert "local" in system and "qwen3.5:9b" in system and "router" in system
+    assert system.index("persona") < system.index("router")
+
+
+def test_fallback_call_names_the_fallback_model():
+    seen = []
+    http = httpx.Client(transport=httpx.MockTransport(_ollama_ok(seen, model="qwen3.5:4b")))
+    send(_brain(), [{"role": "user", "content": "hi"}], status=LiveStatus(ok=True, fallback_ok=True), http=http)
+    assert "qwen3.5:4b" in seen[-1]["messages"][0]["content"]
+    assert "qwen3.5:9b" not in seen[-1]["messages"][0]["content"]
+
+
+def test_personas_say_the_receipt_is_the_truth():
+    for name in ("persona.example.md", "persona.md"):
+        path = BRAINS_REPO / "core" / name
+        if path.exists():
+            text = path.read_text(encoding="utf-8").lower()
+            assert "never claim anything about how jarvis works" in text, name
+            assert "the receipt is the truth" in text, name
 
 
 def test_clock_defaults_to_system_clock():

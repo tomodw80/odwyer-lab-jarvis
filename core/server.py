@@ -165,7 +165,7 @@ class Core:
                        "notes": list(answer.notes)})
         else:
             rc = answer.receipt
-            self._remember(tag, text, rc.text)
+            self._remember(tag, answer.question or text, rc.text)
             # brain and model come from the receipt, and the model id is the one in the reply (law 2).
             self.emit({"type": "answer", "id": ask_id, "text": rc.text, "brain": rc.brain,
                        "model": rc.model, "tokens_in": rc.tokens_in, "tokens_out": rc.tokens_out,
