@@ -3,6 +3,7 @@
 Version history
   1  (no config_version key) brains was a list of {name, provider, model, tier}.
   2  brains is a mapping of name -> entry; boot_brain and meter added.
+  3  memory section added (embedding_model, top_k, min_score) for the notes vault.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import yaml
 
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 REPO_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = REPO_DIR / "config.yaml"
 
@@ -48,7 +49,14 @@ def _migrate_v1_to_v2(cfg: dict) -> dict:
     return cfg
 
 
-MIGRATIONS = {1: _migrate_v1_to_v2}
+def _migrate_v2_to_v3(cfg: dict) -> dict:
+    cfg = copy.deepcopy(cfg)
+    cfg.setdefault("memory", {"embedding_model": "BAAI/bge-small-en-v1.5", "top_k": 4, "min_score": 0.58})
+    cfg["config_version"] = 3
+    return cfg
+
+
+MIGRATIONS = {1: _migrate_v1_to_v2, 2: _migrate_v2_to_v3}
 
 
 def migrate(cfg: dict) -> tuple[dict, int]:

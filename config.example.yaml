@@ -4,7 +4,7 @@
 # under service "jarvis" and referenced by key_name.
 
 # Shape version (law 13). Older shapes are migrated automatically on load.
-config_version: 2
+config_version: 3
 
 # Where Jarvis keeps its data (must be outside the repo).
 # Default: %USERPROFILE%\JarvisData
@@ -59,6 +59,16 @@ brains:
     effort: high
     max_tokens: 16000
     price_usd_per_mtok: {in: 4.00, out: 20.00}
+
+# Memory: the notes vault in data_dir/notes (work notes in data_dir/work/notes).
+#   embedding_model: runs in-process on the CPU (fastembed), never through Ollama.
+#                    Fetch it once with: python -m core.memory download
+#   top_k:           most note excerpts given to the brain per question
+#   min_score:       how close a note must be to the question to be used (0-1)
+memory:
+  embedding_model: BAAI/bge-small-en-v1.5
+  top_k: 4
+  min_score: 0.58
 
 # Default brain when Tom doesn't name one. Must be local.
 boot_brain: local

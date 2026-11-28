@@ -60,12 +60,23 @@ class GateError(Exception):
     """A tool or the tier table is set up wrongly. Raised at startup, never at call time."""
 
 
+class ToolFailed(Exception):
+    """A tool's own refusal or failure, with a message safe to show Tom. It never reaches the
+    audit log (that gets the class name only), and it must never hold work content."""
+
+
 # ---------------------------------------------------------------- THE TIER TABLE
 # Names are "<skill>.<tool>". A tool not listed here can't be registered and never runs.
 # Skills (MCP servers) don't get to say their own tier: this table does.
 TIER_TABLE: MappingProxyType = MappingProxyType({
     # A harmless ACT tool for testing the confirmation card end to end (core/selftest.py).
     "selftest.write_note": Spec(Tier.ACT),
+    # Memory (core/memory.py). Recall reads Tom's own notes; it scans and wraps them itself,
+    # one chunk at a time, so a note line that reads like orders is held back, not the whole note.
+    "memory.recall": Spec(Tier.READ),
+    "memory.find": Spec(Tier.READ),
+    "memory.remember": Spec(Tier.DRAFT),  # a note in data_dir: nothing leaves the machine
+    "memory.forget": Spec(Tier.ACT),  # Recycle Bin; work notes deleted permanently (law 10)
     # Skills add their tools here as they are built, e.g.
     # "email.read":   Spec(Tier.READ, source="email"),
     # "email.draft":  Spec(Tier.DRAFT),
@@ -361,7 +372,8 @@ class Gate:
             return self._logged(out, tag, in_summary, "cancelled by stand down", caller_name,
                                 seconds=time.perf_counter() - started, **extra)
         except Exception as exc:  # noqa: BLE001
-            out = Outcome(decision, tool.name, tier_s, f"{tool.name} failed ({type(exc).__name__}). "
+            why = str(exc) if isinstance(exc, ToolFailed) and str(exc) else type(exc).__name__
+            out = Outcome(decision, tool.name, tier_s, f"{tool.name} failed ({why}). "
                           "Nothing to confirm.", error=type(exc).__name__)
             return self._logged(out, tag, in_summary, f"error: {type(exc).__name__}", caller_name,
                                 seconds=time.perf_counter() - started, **extra)

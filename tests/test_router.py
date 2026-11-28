@@ -205,8 +205,14 @@ def test_third_party_brain_is_talk_only():
 def test_v1_config_migrates():
     v1 = {"data_dir": "x", "brains": [{"name": "l", "provider": "ollama", "model": "m", "tier": "local"}]}
     cfg, start = migrate(v1)
-    assert start == 1 and cfg["config_version"] == 2
+    assert start == 1 and cfg["config_version"] == 3
+    assert cfg["memory"]["embedding_model"] == "BAAI/bge-small-en-v1.5"
     assert cfg["boot_brain"] == "l" and "work" in cfg["brains"]["l"]["allowed_tags"]
+
+
+def test_v2_config_gains_a_memory_section():
+    cfg, start = migrate({"config_version": 2, "data_dir": "x", "brains": {}})
+    assert start == 2 and cfg["config_version"] == 3 and cfg["memory"]["top_k"] == 4
 
 
 def test_routing_words_never_reach_the_brain(tmp_path):
