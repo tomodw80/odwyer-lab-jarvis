@@ -527,3 +527,46 @@ def test_personal_notes_are_never_stamped(tmp_path):
     p = write(tmp_path / "notes" / "mine.md", "# Mine\n\nno date here")
     Vault(tmp_path, FakeEmbedder(), clock=lambda: NOW).sync()
     assert p.read_text(encoding="utf-8") == "# Mine\n\nno date here"
+
+
+# ---------------------------------------------------------------- hourly expiry
+
+
+def test_expiry_also_runs_on_a_timer_while_the_core_is_up(tmp_path):
+    v = Vault(tmp_path, FakeEmbedder(), clock=lambda: NOW)
+    got = v.capture("lift engineer on site", "work")
+    router, _, gate, _ = router_with(tmp_path, v)
+    core = Core(router, gate, Meter(tmp_path / "m.json", 10), gate.switch, vault=v)
+    sent = []
+    core.emit = sent.append
+
+    async def run():
+        v.clock = lambda: NOW + datetime.timedelta(days=31)
+        task = asyncio.create_task(core.housekeeping(every=0.01))
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if any(m["type"] == "notice" for m in sent):
+                break
+        task.cancel()
+
+    asyncio.run(run())
+    assert not (tmp_path / got.rel).exists()
+    assert any("deleted permanently (law 10)" in m.get("text", "") for m in sent if m["type"] == "notice")
+
+
+def test_the_timer_does_nothing_while_stood_down(tmp_path):
+    v = Vault(tmp_path, FakeEmbedder(), clock=lambda: NOW)
+    got = v.capture("lift engineer on site", "work")
+    router, _, gate, _ = router_with(tmp_path, v)
+    core = Core(router, gate, Meter(tmp_path / "m.json", 10), gate.switch, vault=v)
+    core.emit = lambda m: None
+    gate.switch.stand_down("test")
+    v.clock = lambda: NOW + datetime.timedelta(days=31)
+
+    async def run():
+        task = asyncio.create_task(core.housekeeping(every=0.01))
+        await asyncio.sleep(0.1)
+        task.cancel()
+
+    asyncio.run(run())
+    assert (tmp_path / got.rel).exists()

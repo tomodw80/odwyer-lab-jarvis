@@ -26,7 +26,8 @@ Forgetting: a captured note goes to the Recycle Bin (law 5: Jarvis never deletes
 Work notes are the exception Tom set in law 10: forgetting one, after his yes, deletes it
 permanently, and work notes older than 30 days are deleted permanently unless they say
 "pinned: true". Age comes from the note's created: line, which Jarvis adds the first time he
-indexes a work note that has none, so editing a note never restarts its 30 days. Expiries are logged by note id and count only.
+indexes a work note that has none, so editing a note never restarts its 30 days. Expiry runs at
+startup, before each question, and once an hour. Expiries are logged by note id and count only.
 Both indexes use secure_delete, and every work deletion ends with the work index's WAL emptied,
 so deleted work text isn't left behind in the database files.
 

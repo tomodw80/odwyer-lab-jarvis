@@ -51,6 +51,7 @@ HELLO_SECONDS = 5
 MAX_MESSAGE_BYTES = 1 << 20
 HISTORY_TURNS = 20  # question + answer pairs kept in memory (never written to disk)
 SELFTEST_SLOW_SECONDS = 8
+HOUSEKEEPING_SECONDS = 3600  # notes re-indexed and old work notes expired once an hour (law 10)
 # A history entry only goes into a request whose tag is at least as private as its own,
 # so a personal exchange never rides along with a public question to a cloud brain (law 8).
 _RANK = {"public": 0, "personal": 1, "work": 2}
@@ -243,6 +244,24 @@ class Core:
             self.emit({"type": "notice", "kind": "info", "text": report.line()})
         except Exception as exc:  # noqa: BLE001 - say so; answers still work without notes
             self.emit({"type": "notice", "kind": "warn", "text": f"My notes aren't available: {exc}"[:300]})
+
+    async def housekeeping(self, every: float = HOUSEKEEPING_SECONDS) -> None:
+        """While the core runs: once an hour, index changed notes and expire old work notes.
+        Skipped while stood down (nothing runs then); the next hour after "resume" catches up."""
+        if self.vault is None:
+            return
+        while True:
+            await asyncio.sleep(every)
+            if self.switch.stopped:
+                continue
+            try:
+                report = await asyncio.to_thread(self.vault.sync)
+            except Exception as exc:  # noqa: BLE001 - say so, and try again next hour
+                self.emit({"type": "notice", "kind": "warn", "text": f"Hourly notes check failed: {exc}"[:300]})
+                continue
+            if report.expired:
+                self.emit({"type": "notice", "kind": "info", "text": f"{report.expired} work note(s) passed "
+                           "30 days and were deleted permanently (law 10)."})
 
     # -- tools -------------------------------------------------------------
 
@@ -525,12 +544,14 @@ async def _run(core: Core, token: str) -> int:
                      name="jarvis-core-stdin", daemon=True).start()
     warming = asyncio.create_task(core.warm_up())
     indexing = asyncio.create_task(core.prepare_memory())
+    hourly = asyncio.create_task(core.housekeeping())
     await server.shutdown.wait()
     core.stand_down("app closed")
     if core.hotkey is not None:
         core.hotkey.stop()
     warming.cancel()
     indexing.cancel()
+    hourly.cancel()
     await core.release()
     await server.close()
     return 0
