@@ -294,7 +294,8 @@ class Hit:
     @property
     def source(self) -> dict:
         """What the window shows under an answer that used this chunk."""
-        return {"note": self.rel.split("/", 1)[1] if self.rel.startswith("notes/") else self.rel,
+        return {"id": self.note_id,
+                "note": self.rel.split("/", 1)[1] if self.rel.startswith("notes/") else self.rel,
                 "heading": self.heading, "tag": self.tag}
 
 
@@ -393,7 +394,9 @@ CREATE TABLE IF NOT EXISTS notes (
     title TEXT NOT NULL,
     sha TEXT NOT NULL,
     created TEXT,
-    pinned INTEGER NOT NULL DEFAULT 0
+    pinned INTEGER NOT NULL DEFAULT 0,
+    x REAL,
+    y REAL
 );
 CREATE TABLE IF NOT EXISTS chunks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -448,6 +451,10 @@ class Vault:
             db.execute("PRAGMA secure_delete = ON")  # deleted text is zeroed, never left in free pages
             db.execute("PRAGMA journal_mode = WAL")
             db.executescript(_SCHEMA)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(notes)")}
+            for col in ("x", "y"):  # indexes made before the galaxy: add the star position columns
+                if col not in columns:
+                    db.execute(f"ALTER TABLE notes ADD COLUMN {col} REAL")
             for table in ("notes", "chunks"):
                 db.execute("INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? WHERE NOT EXISTS "
                            "(SELECT 1 FROM sqlite_sequence WHERE name = ?)", (table, id_base, table))
@@ -826,6 +833,50 @@ class Vault:
                 self._scrub_work()
                 self._audit("expiry_run", count=expired)
             return expired
+
+    # -- the galaxy (core/galaxy.py) ---------------------------------------
+
+    def galaxy_rows(self, include_work: bool) -> list[dict]:
+        """One row per note: id, path, title, tag, position, chunk count, withheld count and the
+        note's average embedding. The work index is only read when include_work is set."""
+        out = []
+        with self._lock:
+            dbs = [self.db()] + ([self.work_db()] if include_work else [])
+            for db in dbs:
+                vecs: dict[int, list] = {}
+                flagged: dict[int, int] = {}
+                for nid, blob, bad in db.execute("SELECT note_id, vec, flagged FROM chunks"):
+                    vecs.setdefault(nid, []).append(np.frombuffer(blob, dtype=np.float32))
+                    flagged[nid] = flagged.get(nid, 0) + int(bad)
+                for nid, rel, title, tag, x, y in db.execute(
+                        "SELECT id, path, title, tag, x, y FROM notes ORDER BY id"):
+                    if nid not in vecs:
+                        continue  # a note with no text has no star
+                    mean = _normed(np.mean(vecs[nid], axis=0))[0]
+                    out.append({"id": nid, "rel": rel, "title": title, "tag": tag, "x": x, "y": y,
+                                "chunks": len(vecs[nid]), "withheld": flagged.get(nid, 0), "vec": mean})
+        return out
+
+    def set_positions(self, positions: dict[int, tuple[float, float] | None]) -> None:
+        with self._lock:
+            touched = set()
+            for nid, xy in positions.items():
+                db = self._db_for_id(nid)
+                x, y = xy if xy is not None else (None, None)
+                db.execute("UPDATE notes SET x = ?, y = ? WHERE id = ?", (x, y, nid))
+                touched.add(id(db))
+            for db in (self.db(), self.work_db()):
+                if id(db) in touched:
+                    db.commit()
+
+    def signature(self, include_work: bool) -> str:
+        """Changes whenever a note is added, changed, removed or moved. Never holds content."""
+        h = hashlib.sha256()
+        with self._lock:
+            for db in [self.db()] + ([self.work_db()] if include_work else []):
+                for row in db.execute("SELECT id, sha, x, y FROM notes ORDER BY id"):
+                    h.update(repr(row).encode())
+        return h.hexdigest()[:16]
 
     def _audit(self, action: str, **fields) -> None:
         if self.audit is None:

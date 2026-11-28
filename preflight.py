@@ -262,6 +262,31 @@ def main():
     p, f, w = check(f"Memory capture round trip: {trip_msg}", trip_ok)
     passed += p; failed += f; warned += w
 
+    # Galaxy: the star list for a personal chat builds from the real index (without saving),
+    # every star has a place, no work star is in it, and no note text rides along.
+    gal_ok, gal_msg = False, "no index"
+    try:
+        import json as _json
+        from core import galaxy
+        from core.memory import from_config as _vault
+        gv = _vault(_load(repo_dir / "config.yaml"))
+        msg = galaxy.galaxy_message(gv, "personal", persist=False)
+        raw = _json.dumps(msg)
+        texts = [t for (t,) in gv.db().execute("SELECT text FROM chunks")]
+        leaks = sum(1 for t in texts if len(t) > 30 and t[:30] in raw)
+        placed = all(isinstance(s["x"], float) and isinstance(s["y"], float) for s in msg["stars"])
+        work = sum(1 for s in msg["stars"] if s["tag"] == "work")
+        links = sum(1 for s in msg["stars"] if s["link"] is not None)
+        gal_ok = placed and not leaks and not work and len(msg["stars"]) == gv.counts()[0] - \
+            gv.work_db().execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+        gal_msg = (f"{len(msg['stars'])} star(s), {links} constellation line(s), no note text, no work stars"
+                   if gal_ok else f"placed {placed}, text leaks {leaks}, work stars {work}")
+        gv.close()
+    except Exception as exc:
+        gal_msg = f"{type(exc).__name__}: {exc}"
+    p, f, w = check(f"Galaxy: {gal_msg}", gal_ok)
+    passed += p; failed += f; warned += w
+
     # 6. keyring has an "anthropic" entry (warning only)
     keyring_ok = False
     try:

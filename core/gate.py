@@ -77,6 +77,8 @@ TIER_TABLE: MappingProxyType = MappingProxyType({
     "memory.find": Spec(Tier.READ),
     "memory.remember": Spec(Tier.DRAFT),  # a note in data_dir: nothing leaves the machine
     "memory.forget": Spec(Tier.ACT),  # Recycle Bin; work notes deleted permanently (law 10)
+    # Tom clicked a star: open that note on this machine in his .md app. Takes an id, never a path.
+    "galaxy.open_note": Spec(Tier.DRAFT),
     # Skills add their tools here as they are built, e.g.
     # "email.read":   Spec(Tier.READ, source="email"),
     # "email.draft":  Spec(Tier.DRAFT),

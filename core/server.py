@@ -20,9 +20,20 @@ The kill switch (law 6) lives here, because this is where tools and brain calls 
   - a lost window connection also stands down, since Tom can no longer see what's happening
 The app has a backstop on top: if we don't confirm a stand-down within 2 s, it ends this process.
 
-Messages, app -> core: hello, ask, stand_down, resume, selftest, approve, deny, meter, shutdown
+Messages, app -> core: hello, ask, stand_down, resume, selftest, approve, deny, meter, shutdown,
+                       view, open_note, rearrange
 Messages, core -> app: ready, status, answer, refusal, approval, approvals_cleared, tool_result,
-                       stood_down, resumed, meter, warmed, notice, error
+                       stood_down, resumed, meter, warmed, notice, error, galaxy, recall
+
+The galaxy (core/galaxy.py). Neither galaxy message ever carries note text:
+  galaxy     {type, view, stars: [{id, title, tag, folder, x, y, size, ring, link}]}
+             the full star list for the conversation's tag, sent when the window connects, when
+             the tag changes, and after any note change. Work stars only when the tag is work.
+  recall     {type, id, stars: [{id, score}]}
+             the notes recall picked for question `id`, best first, sent before the brain replies
+  view       {type, tag}: the window's conversation tag changed
+  open_note  {type, id}: Tom clicked a star. An id only: the core never accepts a path.
+  rearrange  {type}: Tom picked Rearrange; the only thing that lays every star out again
 
 Memory: "remember that ..." and "forget that ..." in Tom's own words go to the memory tools
 (core/memory.py) instead of a brain. Remember confirms in one line with its receipt; forget
@@ -41,7 +52,7 @@ import time
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
-from core import memory, selftest
+from core import galaxy, memory, selftest
 from core.brains import TAGS
 from core.killswitch import HOTKEY_LABEL, KillSwitch, heard
 from core.meter import MeterError
@@ -74,6 +85,9 @@ class Core:
         self.hotkey = hotkey
         self.brains = brains or {}
         self.vault = vault  # the notes vault, synced at startup; tool calls still go through the gate
+        self.view = "personal"  # the window's conversation tag: decides which stars it may see
+        self._galaxy_sent = None  # (view, signature) of the last galaxy message
+        self._ask_id = None  # the question being answered, for the recall message
         self.history: list[tuple[str, dict]] = []  # (tag, message), memory only
         self.asking = False
         self.acting = 0
@@ -132,6 +146,12 @@ class Core:
                 await self.decide(str(msg.get("id") or ""), kind == "approve")
             elif kind == "meter":
                 self.emit(self.meter_message())
+            elif kind == "view":
+                await self.set_view(str(msg.get("tag") or ""))
+            elif kind == "open_note":
+                await self.open_note(msg.get("id"))
+            elif kind == "rearrange":
+                await self.rearrange()
             else:
                 self.emit({"type": "error", "text": f"The core doesn't know the message type {kind!r}."})
         except Exception as exc:  # noqa: BLE001 - one bad message must never take the core down
@@ -162,6 +182,8 @@ class Core:
         if said == "resume":
             self.resume()
             return
+        if tag != self.view:
+            await self.set_view(tag)
         command = memory.parse_command(text)  # Tom's own words only (law 4)
         if command and self.vault is not None:
             kind, body = command
@@ -172,11 +194,13 @@ class Core:
                        "text": "I'm still answering your last message. Say \"stand down\" to drop it."})
             return
         self.asking = True
+        self._ask_id = ask_id
         self.send_status()
         try:
             answer = await asyncio.to_thread(self.router.ask, text, tag, None, self.history_for(tag))
         finally:
             self.asking = False
+            self._ask_id = None
         if answer.refusal or answer.receipt is None:
             self.emit({"type": "refusal", "id": ask_id, "text": answer.refusal or "No answer.",
                        "notes": list(answer.notes)})
@@ -193,6 +217,56 @@ class Core:
                        "warning": answer.warning, "sources": list(answer.sources)})
         self.emit(self.meter_message())
         self.send_status()
+        await self.send_galaxy()  # recall re-reads edited notes, so the sky may have changed
+
+    # -- the galaxy --------------------------------------------------------
+
+    def watch_recall(self, recall):
+        """Wrap the router's recall so the window hears which notes were picked, before the
+        brain replies. Runs on the router's worker thread; emit is safe from any thread."""
+        def watched(question, tag, allowed):
+            found, notes = recall(question, tag, allowed)
+            if found is not None:
+                self.emit(galaxy.recall_message(found, self._ask_id))
+            return found, notes
+        return watched
+
+    async def send_galaxy(self, force: bool = False) -> None:
+        """The star list for the current view, if anything changed since the last one."""
+        if self.vault is None:
+            return
+        view = self.view
+        try:
+            sig = await asyncio.to_thread(self.vault.signature, view == "work")
+            if not force and self._galaxy_sent == (view, sig):
+                return
+            msg = await asyncio.to_thread(galaxy.galaxy_message, self.vault, view)
+            sig = await asyncio.to_thread(self.vault.signature, view == "work")  # placing may move none, add some
+        except Exception as exc:  # noqa: BLE001 - the chat works without a sky
+            self.emit({"type": "notice", "kind": "warn", "text": f"The notes galaxy isn't available: {exc}"[:300]})
+            return
+        self._galaxy_sent = (view, sig)
+        self.emit(msg)
+
+    async def set_view(self, tag: str) -> None:
+        if tag not in TAGS:
+            return
+        self.view = tag
+        await self.send_galaxy(force=True)
+
+    async def open_note(self, note_id) -> None:
+        out = await asyncio.to_thread(self.gate.call, galaxy.OPEN_NOTE,
+                                      {"note_id": note_id, "view": self.view}, tag=self.view)
+        if not out.confirmed:
+            self.emit({"type": "notice", "kind": "warn",
+                       "text": "I didn't open that note: " + out.message.replace(f"{galaxy.OPEN_NOTE} failed ", "")})
+
+    async def rearrange(self) -> None:
+        if self.vault is None:
+            return
+        await asyncio.to_thread(galaxy.rearrange, self.vault)
+        await self.send_galaxy(force=True)
+        self.emit({"type": "notice", "kind": "info", "text": "Rearranged the galaxy."})
 
     # -- memory ------------------------------------------------------------
 
@@ -210,6 +284,7 @@ class Core:
                    "message": msg, "receipt": out.receipt, "confirmed": out.confirmed, "ask_id": ask_id,
                    "loud": not out.confirmed})
         self.send_status()
+        await self.send_galaxy()
 
     async def forget(self, fact: str, tag: str, ask_id=None) -> None:
         found = await asyncio.to_thread(self.gate.call, memory.FIND, {"query": fact}, tag=tag)
@@ -242,6 +317,7 @@ class Core:
         try:
             report = await asyncio.to_thread(self.vault.sync)
             self.emit({"type": "notice", "kind": "info", "text": report.line()})
+            await self.send_galaxy(force=True)
         except Exception as exc:  # noqa: BLE001 - say so; answers still work without notes
             self.emit({"type": "notice", "kind": "warn", "text": f"My notes aren't available: {exc}"[:300]})
 
@@ -262,6 +338,7 @@ class Core:
             if report.expired:
                 self.emit({"type": "notice", "kind": "info", "text": f"{report.expired} work note(s) passed "
                            "30 days and were deleted permanently (law 10)."})
+            await self.send_galaxy()
 
     # -- tools -------------------------------------------------------------
 
@@ -297,6 +374,8 @@ class Core:
             self.history.clear()
             result["message"] += ". I've also cleared this conversation from my short-term memory."
         self.emit(result)
+        if out.tool == memory.FORGET:
+            await self.send_galaxy()
         self.send_status()
 
     @staticmethod
@@ -484,10 +563,12 @@ def build():
     selftest.register(gate, ddir / "selftest", SWITCH)
     vault = memory.from_config(cfg, audit=audit)
     memory.register(gate, vault)
+    galaxy.register(gate, vault)
     router = Router(shelf, statuses, meter, audit=audit, switch=SWITCH, recall=memory.recaller(gate))
     brains = {name: {"ok": st.ok, "reason": st.reason, "boot": name == shelf.boot_brain}
               for name, st in statuses.items()}
     core = Core(router, gate, meter, SWITCH, audit=audit, hotkey=hotkey, brains=brains, vault=vault)
+    router.recall = core.watch_recall(router.recall)
     local = [b for b in shelf.brains.values() if b.is_local and statuses[b.name].ok]
 
     def warm_job() -> list[dict]:

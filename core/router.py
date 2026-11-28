@@ -13,7 +13,8 @@ Every call (and every refusal) is one line in the audit log, without message con
 A call in flight runs under the kill switch, so "stand down" cancels it at once (law 6).
 
 Memory (core/memory.py): before the brain is asked, Tom's notes are searched, but only notes
-whose tag that brain may see under the rules above (law 8). Talk-only brains get none (law 7).
+whose tag that brain may see under the rules above (law 8), and work notes only when the
+conversation is tagged work: the same rule the galaxy follows. Talk-only brains get none (law 7).
 If notes are used, the request's tag is raised to the most private of them, so the audit line and
 the conversation history carry the right tag, and the answer lists the notes it was given.
 
@@ -194,7 +195,8 @@ class Router:
         content, notes, sources = question, list(r.notes), []
         if self.recall is not None and not r.brain.talk_only:
             # The brain may only be given notes whose tag it could be sent directly (law 8).
-            allowed = frozenset(t for t in TAGS if self._privacy_refusal(r.brain, t) is None)
+            allowed = frozenset(t for t in TAGS if self._privacy_refusal(r.brain, t) is None
+                                and (t != "work" or tag == "work"))  # work notes only in work chats
             found, memory_notes = self.recall(question, tag, allowed)
             notes += memory_notes
             if found is not None and found.hits:
