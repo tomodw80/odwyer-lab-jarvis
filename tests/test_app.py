@@ -273,3 +273,31 @@ def test_resumed_is_as_visible_as_stood_down_in_green(ui):
     stop = STYLE.split("QLabel#notice_stop")[1].split("}")[0]
     assert GREEN in rule and "font-weight: 600" in rule
     assert rule.split("font-size:")[1].split(";")[0] == stop.split("font-size:")[1].split(";")[0]
+
+
+# ---------------------------------------------------------------- finished cards
+
+
+def _buttons_gone(card):
+    return card.approve_btn.isHidden() and card.deny_btn.isHidden()
+
+
+def test_decided_cards_lose_their_buttons(ui):
+    link, _, win, _ = ui
+    for cid in ("c0000001", "c0000002", "c0000003", "c0000004"):
+        msg = card_msg(cid)
+        if cid == "c0000003":
+            msg["seconds"] = 1
+        link.message.emit(msg)
+    cards = {cid: win.cards[cid] for cid in ("c0000001", "c0000002", "c0000003", "c0000004")}
+    assert not any(_buttons_gone(c) for c in cards.values())  # open cards keep them
+    cards["c0000001"].approve_btn.click()  # approved
+    cards["c0000002"].deny_btn.click()  # denied
+    QTest.qWait(1300)  # c0000003 expires
+    link.message.emit({"type": "approvals_cleared"})  # c0000004 stood down
+    for cid, card in cards.items():
+        assert _buttons_gone(card), cid
+    assert "Approved" in cards["c0000001"].state.text()
+    assert "Denied" in cards["c0000002"].state.text()
+    assert "Expired" in cards["c0000003"].state.text()
+    assert "stand down" in cards["c0000004"].state.text()

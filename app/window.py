@@ -116,8 +116,11 @@ class ApprovalCard(QFrame):
     def close_card(self, text: str) -> None:
         self.open = False
         self._timer.stop()
+        # A decided card has nothing left to click, so the buttons go entirely.
         self.approve_btn.setEnabled(False)
         self.deny_btn.setEnabled(False)
+        self.approve_btn.hide()
+        self.deny_btn.hide()
         self.state.setText(text)
         self.setProperty("done", True)
         self.style().unpolish(self)
