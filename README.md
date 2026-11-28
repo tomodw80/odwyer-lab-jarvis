@@ -61,6 +61,36 @@ python preflight.py
 
 This checks: Python version, config loading, data directory, secret scanning, Ollama availability, and API key status.
 
+## Performance on Intel laptops
+
+On an Intel Core Ultra laptop (Arc iGPU, 16 GB shared RAM), Ollama runs on the CPU by default.
+Two user environment variables put the model on the integrated GPU instead, through Vulkan:
+
+```powershell
+setx OLLAMA_VULKAN 1        # use the Vulkan backend
+setx OLLAMA_IGPU_ENABLE 1   # allow an integrated GPU (Ollama skips iGPUs otherwise)
+```
+
+Quit Ollama from the tray and start it again so it picks them up. Its server log should show
+`library=Vulkan ... type=iGPU`, and `scripts\bench_local.py` should report `100% GPU`.
+
+Measured with `scripts\bench_local.py` (Core Ultra 5 125H, Vulkan on, ~740-token persona,
+`think: false`, 8K context):
+
+| | qwen3.5:9b | gemma4:12b |
+|---|---|---|
+| Cold load | 32 s | 59 s |
+| First reply (load + persona + answer) | 41 s | 81 s |
+| Same question again (persona cached) | 2.9 s | 5.9 s |
+| New short question | 6.8 s | 10.3 s |
+| Reading the persona, new question | 3.6 s (207 tok/s) | 7.1 s (105 tok/s) |
+| Writing speed | ~9 tok/s | ~5.5 tok/s |
+| ~300-word answer | 50 s (403 tok) | 59 s (280 tok) |
+
+On this hardware neither model reused the cached persona once the question changed: every new
+question re-reads the whole system prompt, so a shorter persona makes every reply faster.
+Writing speed is the bottleneck for long answers. Keep spoken replies short.
+
 ## Project Structure
 
 ```
