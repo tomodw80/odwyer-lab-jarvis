@@ -196,6 +196,18 @@ class MainWindow(QMainWindow):
         self.items.addStretch(1)
         self.scroll.setWidget(inner)
         outer.addWidget(self.scroll, 1)
+        # Follow new messages unless Tom has scrolled up to read; then offer a jump-down button.
+        self._follow = True
+        bar = self.scroll.verticalScrollBar()
+        bar.valueChanged.connect(self._scrolled)
+        bar.rangeChanged.connect(self._grew)
+        self.new_btn = QPushButton("New message ↓", self.scroll)
+        self.new_btn.setObjectName("newmsg")
+        self.new_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.new_btn.clicked.connect(self.jump_to_bottom)
+        self.new_btn.hide()
+        self.scroll.installEventFilter(self)
+        self.last_item: QWidget | None = None
 
         # composer: tag picker, text box, send
         composer = QFrame(objectName="composer")
@@ -245,8 +257,46 @@ class MainWindow(QMainWindow):
             row.addWidget(widget, 4)
             row.addStretch(1)
         self.items.insertLayout(self.items.count() - 1, row)
-        QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(
-            self.scroll.verticalScrollBar().maximum()))
+        self.last_item = widget
+        if self._follow:
+            QTimer.singleShot(0, self._to_bottom)
+        else:
+            self._place_new_btn()
+            self.new_btn.show()
+            self.new_btn.raise_()
+
+    # -- scrolling ---------------------------------------------------------
+
+    def _to_bottom(self) -> None:
+        bar = self.scroll.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def _scrolled(self, value: int) -> None:
+        bar = self.scroll.verticalScrollBar()
+        self._follow = value >= bar.maximum() - 24
+        if self._follow:
+            self.new_btn.hide()
+
+    def _grew(self, _min: int, maximum: int) -> None:
+        # Content got taller (a new message, or text re-wrapping): stay at the bottom if following.
+        if self._follow:
+            self.scroll.verticalScrollBar().setValue(maximum)
+
+    def jump_to_bottom(self) -> None:
+        self._follow = True
+        self._to_bottom()
+        self.new_btn.hide()
+
+    def _place_new_btn(self) -> None:
+        self.new_btn.adjustSize()
+        vp = self.scroll.viewport().geometry()
+        self.new_btn.move(vp.x() + (vp.width() - self.new_btn.width()) // 2,
+                          vp.y() + vp.height() - self.new_btn.height() - 12)
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt name
+        if obj is self.scroll and event.type() == event.Type.Resize and self.new_btn.isVisible():
+            self._place_new_btn()
+        return super().eventFilter(obj, event)
 
     def add_notice(self, text: str, kind: str = "info") -> None:
         lab = _label(text, f"notice_{kind}", selectable=True)

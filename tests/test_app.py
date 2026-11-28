@@ -223,3 +223,53 @@ def test_selftest_command_asks_for_an_act_card(ui):
     link, _, win, _ = ui
     typed(win, "/selftest slow")
     assert link.sent[-1] == {"type": "selftest", "slow": True, "tag": "personal"}
+
+
+# ---------------------------------------------------------------- scrolling
+
+
+def _fill(link, win, n=30):
+    win.resize(700, 420)
+    win.show()
+    for _ in range(n):
+        link.message.emit(answer())
+    QTest.qWait(80)
+
+
+def test_new_messages_scroll_into_view(ui):
+    link, _, win, _ = ui
+    _fill(link, win)
+    bar = win.scroll.verticalScrollBar()
+    assert bar.maximum() > 0 and bar.value() == bar.maximum()
+    link.message.emit({"type": "resumed"})  # status lines too
+    link.message.emit(card_msg("aaaa0001"))  # and cards
+    QTest.qWait(80)
+    assert bar.value() == bar.maximum()
+    assert win.new_btn.isHidden()
+
+
+def test_reading_older_messages_isnt_interrupted(ui):
+    link, _, win, _ = ui
+    _fill(link, win)
+    bar = win.scroll.verticalScrollBar()
+    bar.setValue(0)
+    link.message.emit(answer())
+    QTest.qWait(80)
+    assert bar.value() == 0
+    assert not win.new_btn.isHidden()
+    win.new_btn.click()
+    QTest.qWait(80)
+    assert bar.value() == bar.maximum() and win.new_btn.isHidden()
+
+
+def test_resumed_is_as_visible_as_stood_down_in_green(ui):
+    from app.style import GREEN, STYLE
+    link, _, win, _ = ui
+    link.message.emit({"type": "resumed"})
+    assert win.last_item.objectName() == "notice_ok" and win.last_item.text() == "Resumed."
+    link.message.emit({"type": "stood_down", "reason": "x"})
+    assert win.last_item.objectName() == "notice_stop"
+    rule = STYLE.split("QLabel#notice_ok")[1].split("}")[0]
+    stop = STYLE.split("QLabel#notice_stop")[1].split("}")[0]
+    assert GREEN in rule and "font-weight: 600" in rule
+    assert rule.split("font-size:")[1].split(";")[0] == stop.split("font-size:")[1].split(";")[0]

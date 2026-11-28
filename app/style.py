@@ -44,6 +44,8 @@ QLabel#meta {{ color: {MUTED}; font-size: 8.5pt; }}
 QLabel#notice_info {{ color: {MUTED}; font-size: 9pt; }}
 QLabel#notice_warn {{ color: {AMBER}; font-size: 9pt; }}
 QLabel#notice_stop {{ color: {RED}; font-size: 9.5pt; font-weight: 600; }}
+QLabel#notice_ok {{ color: {GREEN}; font-size: 9.5pt; font-weight: 600; }}
+QPushButton#newmsg {{ background: #2c3a55; border: 1px solid {ACCENT}; border-radius: 12px; padding: 4px 14px; }}
 
 QFrame#card {{ background: {RAISED}; border: 1px solid {AMBER}; border-radius: 10px; }}
 QFrame#card[done="true"] {{ border: 1px solid {LINE}; }}

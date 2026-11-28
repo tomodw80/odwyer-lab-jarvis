@@ -25,7 +25,7 @@ class Controller(QObject):
     status = Signal(str, bool)  # state (starting/idle/thinking/acting/waiting/offline), stood down?
     answer = Signal(dict)
     refusal = Signal(dict)
-    notice = Signal(str, str)  # text, kind: info | warn | stop
+    notice = Signal(str, str)  # text, kind: info | ok | warn | stop
     approval = Signal(dict)
     tool_result = Signal(dict)
     approvals_cleared = Signal()
@@ -159,7 +159,7 @@ class Controller(QObject):
             self._set_state(self.state)
         elif kind == "resumed":
             self.stopped = False
-            self.notice.emit("Resumed.", "info")
+            self.notice.emit("Resumed.", "ok")
             self._set_state(self.state)
         elif kind == "error":
             self.notice.emit(str(msg.get("text") or "The core reported an error."), "warn")
