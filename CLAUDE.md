@@ -33,6 +33,7 @@ These laws apply to every change. If a request conflicts with one, stop and say 
     Work mode: work files live in data/work/ and are deleted after 30 days unless pinned. Screen memory
     pauses in work mode. Logs, crash reports and the audit log hold counts and ids for work items, never
     names or content. A tag can be raised automatically (personal to work), only lowered by Tom.
+    Work notes are only recalled, and work stars only shown, in work-tagged chats.
 
 ## Structure
 11. One skill = one MCP server under skills/. Skills never import each other; they talk through the core.
