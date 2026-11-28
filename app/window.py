@@ -1,5 +1,6 @@
 """The main window: chat panel, status line, brain badge, privacy tag picker, spend meter,
-and confirmation cards for ACT-tier actions.
+confirmation cards for ACT-tier actions, and the notes galaxy on the right (app/galaxy.py).
+Ctrl+G or the Galaxy button shows and hides it; the choice is remembered (QSettings).
 
 Everything a brain or a tool says is shown as plain text, never as HTML, so a reply can't
 draw buttons, links or images of its own into the window (law 4).
@@ -7,13 +8,15 @@ draw buttons, links or images of its own into the window (law 4).
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from PySide6.QtGui import QFont, QFontMetrics
+from PySide6.QtGui import QFont, QFontMetrics, QKeySequence, QShortcut
+
+from app.galaxy import GalaxyView
 
 from app.style import (
     BASE_PT, JARVIS_BUBBLE_CHARS, STATE_COLOURS, TAG_COLOURS, TOM_BUBBLE_CHARS, make_icon,
@@ -153,6 +156,37 @@ class ApprovalCard(QFrame):
         self.style().polish(self)
 
 
+class SourcesRow(QWidget):
+    """'From memory:' and one small button per note the answer was given. Clicking one makes
+    that note's star pulse. Button text is plain (and '&' is doubled so Qt draws it)."""
+
+    pulse = Signal(int)
+
+    def __init__(self, sources: list[dict]):
+        super().__init__()
+        self.setObjectName("sources")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        lay.addWidget(_label("From memory:", "notice_info"))
+        self.buttons = []
+        for src in sources:
+            heads = [str(h) for h in src.get("headings") or []]
+            text = str(src.get("note")) + (f" ({'; '.join(heads)})" if heads else "")
+            btn = QPushButton(text.replace("&", "&&"))
+            btn.setObjectName("source")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip("Show this note in the galaxy")
+            if src.get("id") is not None:
+                btn.clicked.connect(lambda _=False, i=int(src["id"]): self.pulse.emit(i))
+            lay.addWidget(btn)
+            self.buttons.append(btn)
+        lay.addStretch(1)
+
+    def text(self) -> str:
+        return "From memory: " + ", ".join(b.text().replace("&&", "&") for b in self.buttons)
+
+
 class Composer(QPlainTextEdit):
     """Enter sends, Shift+Enter makes a new line."""
 
@@ -166,13 +200,14 @@ class Composer(QPlainTextEdit):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, controller):
+    def __init__(self, controller, settings: QSettings | None = None):
         super().__init__()
         self.controller = controller
+        self.settings = settings if settings is not None else QSettings("Jarvis", "Jarvis")
         self.cards: dict[str, ApprovalCard] = {}
         self.setWindowTitle("Jarvis")
         self.setWindowIcon(make_icon())
-        self.resize(760, 680)
+        self.resize(1180, 720)
         self.setMinimumSize(420, 420)
         self._told_about_tray = False
 
@@ -210,8 +245,45 @@ class MainWindow(QMainWindow):
         self.standdown_btn.setObjectName("standdown")
         self.standdown_btn.setToolTip("Stops everything at once (same as Ctrl+Alt+Esc or typing \"stand down\").")
         self.standdown_btn.clicked.connect(lambda: self.controller.stand_down("window"))
+        self.galaxy_btn = QPushButton("Galaxy")
+        self.galaxy_btn.setObjectName("galaxy_toggle")
+        self.galaxy_btn.setCheckable(True)
+        self.galaxy_btn.setToolTip("Show or hide the notes galaxy (Ctrl+G)")
+        self.galaxy_btn.clicked.connect(lambda: self.toggle_galaxy())
+        h.addWidget(self.galaxy_btn)
         h.addWidget(self.standdown_btn)
         outer.addWidget(header)
+
+        # Shown only while a script (Claude Code, a live test) is driving this window, so Tom
+        # never mistakes it for his own Jarvis and types into it.
+        self.test_banner = _label("", "test_banner")
+        self.test_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.test_banner.hide()
+        outer.addWidget(self.test_banner)
+
+        # body: the chat column on the left, the galaxy panel on the right (about a third)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        chat = QVBoxLayout()
+        chat.setContentsMargins(0, 0, 0, 0)
+        chat.setSpacing(0)
+        body.addLayout(chat, 2)
+        self.galaxy_panel = QFrame(objectName="galaxy_panel")
+        gp = QVBoxLayout(self.galaxy_panel)
+        gp.setContentsMargins(0, 0, 0, 0)
+        gp.setSpacing(0)
+        # Room for Jarvis's line face (Phase 2): an empty slot above the sky, zero height for now.
+        self.face_slot = QWidget(objectName="face_slot")
+        self.face_slot.setFixedHeight(0)
+        gp.addWidget(self.face_slot)
+        self.galaxy = GalaxyView()
+        gp.addWidget(self.galaxy, 1)
+        body.addWidget(self.galaxy_panel, 1)
+        outer.addLayout(body, 1)
+        self.galaxy.open_requested.connect(self.controller.open_note)
+        self.galaxy.rearrange_requested.connect(self.controller.rearrange)
+        QShortcut(QKeySequence("Ctrl+G"), self, activated=lambda: self.toggle_galaxy())
 
         # transcript
         self.scroll = QScrollArea()
@@ -223,7 +295,7 @@ class MainWindow(QMainWindow):
         self.items.setSpacing(10)
         self.items.addStretch(1)
         self.scroll.setWidget(inner)
-        outer.addWidget(self.scroll, 1)
+        chat.addWidget(self.scroll, 1)
         # Follow new messages unless Tom has scrolled up to read; then offer a jump-down button.
         self._follow = True
         bar = self.scroll.verticalScrollBar()
@@ -261,7 +333,7 @@ class MainWindow(QMainWindow):
         self.send_btn.setObjectName("send")
         self.send_btn.clicked.connect(self.send)
         c.addWidget(self.send_btn, 0, Qt.AlignmentFlag.AlignBottom)
-        outer.addWidget(composer)
+        chat.addWidget(composer)
 
         controller.status.connect(self.show_status)
         controller.answer.connect(self.show_answer)
@@ -271,8 +343,11 @@ class MainWindow(QMainWindow):
         controller.tool_result.connect(self.show_tool_result)
         controller.approvals_cleared.connect(self.clear_cards)
         controller.meter.connect(self.show_meter)
+        controller.galaxy.connect(self.galaxy.set_stars)
+        controller.recall.connect(self.galaxy.light)
         self._tag_changed()
         self.show_status(controller.state, controller.stopped)
+        self.toggle_galaxy(self._galaxy_saved())
 
     # -- adding things to the transcript -----------------------------------
 
@@ -351,6 +426,7 @@ class MainWindow(QMainWindow):
         colour = STATE_COLOURS.get(state, STATE_COLOURS["idle"])
         if stopped:
             colour = STATE_COLOURS["offline"]
+        self.galaxy.set_stopped(stopped)
         self.status_label.setText(text)
         self.status_label.setToolTip("Stood down: tools are paused until you say \"resume\"." if stopped else "")
         self.dot.setStyleSheet(f"color: {colour};")
@@ -363,14 +439,14 @@ class MainWindow(QMainWindow):
         if msg.get("cost_eur"):
             meta += f" · EUR {float(msg['cost_eur']):.4f}"
         self._add(Bubble("jarvis", str(msg.get("text") or "").strip(), meta))
+        self.galaxy.answered(msg.get("id"))
         sources = msg.get("sources") or []
         if sources:
-            # The notes this answer was given, so Tom can check where it came from.
-            parts = []
-            for src in sources:
-                heads = [str(h) for h in src.get("headings") or []]
-                parts.append(str(src.get("note")) + (f" ({'; '.join(heads)})" if heads else ""))
-            self.add_notice("From memory: " + ", ".join(parts), "info")
+            # The notes this answer was given, so Tom can check where it came from; a click
+            # makes that note's star pulse.
+            row = SourcesRow(sources)
+            row.pulse.connect(self.galaxy.pulse)
+            self._add(row, "center")
         for note in msg.get("notes") or []:
             self.add_notice(str(note), "warn")
         if msg.get("warning"):
@@ -378,6 +454,7 @@ class MainWindow(QMainWindow):
             self.add_notice("⚠ " + str(msg["warning"]), "stop")
 
     def show_refusal(self, msg: dict) -> None:
+        self.galaxy.answered(msg.get("id"))
         self.badge.setText("no brain answered")
         for note in msg.get("notes") or []:
             self.add_notice(str(note), "warn")
@@ -436,8 +513,32 @@ class MainWindow(QMainWindow):
 
     def _tag_changed(self) -> None:
         tag = self.tag.currentData()
+        self.controller.set_view(tag)  # work stars only appear in a work conversation
         self.tag.setToolTip(TAG_HELP.get(tag, ""))
         self.tag.setStyleSheet(f"QComboBox {{ color: {TAG_COLOURS.get(tag, '#e4e7ee')}; }}")
+
+    def show_test_banner(self, text: str = "Test run: Claude Code is driving") -> None:
+        """A bar across the window while a script drives it. Plain text, like everything else."""
+        self.test_banner.setText(text)
+        self.test_banner.show()
+        self.setWindowTitle(f"Jarvis ({text})")
+
+    # -- the galaxy panel --------------------------------------------------
+
+    def _galaxy_saved(self) -> bool:
+        value = self.settings.value("galaxy/visible", True)
+        return value not in (False, "false", "0", 0)
+
+    def toggle_galaxy(self, show: bool | None = None) -> None:
+        show = (not self.galaxy_panel.isVisibleTo(self)) if show is None else bool(show)
+        self.galaxy_panel.setVisible(show)
+        self.galaxy_btn.setChecked(show)
+        self.settings.setValue("galaxy/visible", show)
+
+    def changeEvent(self, event):  # noqa: N802 - Qt name
+        if event.type() == QEvent.Type.WindowStateChange:
+            self.galaxy.set_paused(self.isMinimized())  # nothing moves while minimised
+        super().changeEvent(event)
 
     # -- window behaviour --------------------------------------------------
 

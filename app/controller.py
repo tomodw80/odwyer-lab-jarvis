@@ -30,6 +30,8 @@ class Controller(QObject):
     tool_result = Signal(dict)
     approvals_cleared = Signal()
     meter = Signal(dict)
+    galaxy = Signal(dict)  # the star list (ids, titles, tags, positions; never note text)
+    recall = Signal(dict)  # the notes picked for the question being answered
 
     def __init__(self, link, parent=None):
         super().__init__(parent)
@@ -37,6 +39,7 @@ class Controller(QObject):
         self.state = "starting"
         self.stopped = False
         self._ids = itertools.count(1)
+        self.view = "personal"  # the conversation tag the window shows; the core sends stars for it
         self._ack = QTimer(self, singleShot=True, interval=ACK_MS)
         self._ack.timeout.connect(self._no_ack)
         link.message.connect(self._on_message)
@@ -73,6 +76,22 @@ class Controller(QObject):
             msg = {"type": "ask", "id": next(self._ids), "text": text, "tag": tag}
         if not self.link.send(msg):
             self.notice.emit("The core isn't connected, so nothing was sent. Say \"resume\" to start it.", "warn")
+
+    # -- the galaxy --------------------------------------------------------
+
+    def set_view(self, tag: str) -> None:
+        """The conversation tag changed: the core sends the stars that tag may see."""
+        if tag in TAGS:
+            self.view = tag
+            self.link.send({"type": "view", "tag": tag})
+
+    def open_note(self, note_id: int) -> None:
+        """Tom clicked a star. Only the id goes to the core: it finds and checks the path itself."""
+        if not self.link.send({"type": "open_note", "id": int(note_id)}):
+            self.notice.emit("The core isn't connected, so I can't open that note.", "warn")
+
+    def rearrange(self) -> None:
+        self.link.send({"type": "rearrange"})
 
     def approve(self, approval_id: str) -> None:
         if not self.link.send({"type": "approve", "id": approval_id}):
@@ -127,6 +146,7 @@ class Controller(QObject):
         kind = msg.get("type")
         if kind == "ready":
             self.stopped = bool(msg.get("stopped"))
+            self.link.send({"type": "view", "tag": self.view})  # ask for this tag's stars
             hk = msg.get("hotkey") or {}
             if hk.get("ok"):
                 self.notice.emit(f"Ready. {hk.get('label', 'The hotkey')} stops everything.", "info")
@@ -151,6 +171,10 @@ class Controller(QObject):
             self.approvals_cleared.emit()
         elif kind == "meter":
             self.meter.emit(msg)
+        elif kind == "galaxy":
+            self.galaxy.emit(msg)
+        elif kind == "recall":
+            self.recall.emit(msg)
         elif kind == "stood_down":
             self._ack.stop()
             self.stopped = True

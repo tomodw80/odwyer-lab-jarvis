@@ -85,6 +85,13 @@ QMenu {{ background: {PANEL}; border: 1px solid {LINE}; padding: 4px; }}
 QMenu::item {{ padding: 5px 22px; }}
 QMenu::item:selected {{ background: #2c3a55; }}
 QToolTip {{ background: {RAISED}; color: {TEXT}; border: 1px solid {LINE}; }}
+QLabel#test_banner {{ background: #5a3a12; color: #ffe2a8; border-bottom: 2px solid {AMBER};
+                      font-size: {STRONG_PT}pt; font-weight: 700; padding: 8px; }}
+QFrame#galaxy_panel {{ background: #06070b; border-left: 1px solid {LINE}; }}
+QPushButton#galaxy_toggle:checked {{ background: #2c3a55; border: 1px solid {ACCENT}; }}
+QPushButton#source {{ background: transparent; border: none; color: {ACCENT}; padding: 0 2px;
+                      font-size: {SMALL_PT}pt; text-decoration: underline; }}
+QPushButton#source:hover {{ color: {TEXT}; }}
 """
 
 

@@ -56,10 +56,12 @@ class FakeLink(QObject):
 
 
 @pytest.fixture
-def ui(qapp):
+def ui(qapp, tmp_path):
+    from PySide6.QtCore import QSettings
     link = FakeLink()
     ctl = Controller(link)
-    win = MainWindow(ctl)
+    # A throwaway settings file: tests never touch the real app's remembered choices.
+    win = MainWindow(ctl, settings=QSettings(str(tmp_path / "ui.ini"), QSettings.Format.IniFormat))
     tray = Tray(ctl, win)
     yield link, ctl, win, tray
     win.keep_in_tray = False
@@ -413,13 +415,16 @@ def test_an_answer_from_memory_lists_its_notes(ui):
     msg["sources"] = [{"note": "kit.md", "headings": ["Networking"], "tag": "personal"},
                       {"note": "captures/2026-11-28-143012.md", "headings": [], "tag": "personal"}]
     link.message.emit(msg)
-    assert "From memory: kit.md (Networking), captures/2026-11-28-143012.md" in _notices(win)
+    from app.window import SourcesRow
+    (row,) = win.findChildren(SourcesRow)
+    assert row.text() == "From memory: kit.md (Networking), captures/2026-11-28-143012.md"
 
 
 def test_an_answer_without_memory_lists_nothing(ui):
     link, _, win, _ = ui
     link.message.emit(answer())
-    assert not any(t.startswith("From memory") for t in _notices(win))
+    from app.window import SourcesRow
+    assert not win.findChildren(SourcesRow)
 
 
 def test_a_failed_remember_is_shown_loudly(ui):
