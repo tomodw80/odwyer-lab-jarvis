@@ -1,0 +1,140 @@
+"""Jarvis preflight checks.
+
+Prints a tick or cross per check, ending with "N pass, N fail".
+"""
+
+import os
+import sys
+import subprocess
+import datetime
+from pathlib import Path
+
+
+def check(label, ok, warn_only=False):
+    """Record a check result. Returns (pass, fail, warn) counts tuple."""
+    if ok:
+        print(f"  [PASS] {label}")
+        return (1, 0, 0)
+    elif warn_only:
+        print(f"  [WARN] {label}")
+        return (0, 0, 1)
+    else:
+        print(f"  [FAIL] {label}")
+        return (0, 1, 0)
+
+
+def main():
+    passed = 0
+    failed = 0
+    warned = 0
+
+    repo_dir = Path(__file__).resolve().parent
+
+    # 1. venv is Python 3.12
+    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    p, f, w = check(f"Python {version} in venv", version == "3.12")
+    passed += p; failed += f; warned += w
+
+    # 2. config.yaml loads
+    config = None
+    try:
+        import yaml
+        config_path = repo_dir / "config.yaml"
+        with open(config_path) as fh:
+            config = yaml.safe_load(fh)
+        ok = config is not None and isinstance(config, dict)
+    except Exception:
+        ok = False
+    p, f, w = check("config.yaml loads", ok)
+    passed += p; failed += f; warned += w
+
+    # 3. data_dir exists and is outside the repo
+    data_dir_ok = False
+    if config and "data_dir" in config:
+        raw = config["data_dir"]
+        expanded = Path(os.path.expandvars(raw)).resolve()
+        if not expanded.exists():
+            try:
+                expanded.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+        # Check it exists and is outside the repo
+        try:
+            expanded.relative_to(repo_dir)
+            data_dir_ok = False  # it's inside the repo — bad
+        except ValueError:
+            data_dir_ok = expanded.exists()  # outside repo — good if it exists
+    p, f, w = check("data_dir exists and is outside repo", data_dir_ok)
+    passed += p; failed += f; warned += w
+
+    # 4. gitleaks finds nothing in tracked files
+    gitleaks_ok = False
+    # Check if there are any commits yet
+    has_commits = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        capture_output=True, timeout=5,
+    ).returncode == 0
+    if not has_commits:
+        gitleaks_ok = True  # nothing to scan yet
+    else:
+        for cmd in [
+            ["gitleaks", "git", "-s", str(repo_dir), "--no-banner"],
+            [sys.executable, "-m", "pre_commit", "run", "gitleaks", "--all-files"],
+        ]:
+            try:
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=60,
+                    cwd=str(repo_dir),
+                )
+                gitleaks_ok = result.returncode == 0
+                break
+            except (FileNotFoundError, Exception):
+                continue
+    p, f, w = check("gitleaks finds no secrets in tracked files", gitleaks_ok)
+    passed += p; failed += f; warned += w
+
+    # 5. Ollama answers on localhost with at least one model
+    ollama_ok = False
+    try:
+        import httpx
+        resp = httpx.get("http://127.0.0.1:11434/api/tags", timeout=5)
+        if resp.status_code == 200:
+            data = resp.json()
+            models = data.get("models", [])
+            ollama_ok = len(models) > 0
+    except Exception:
+        pass
+    p, f, w = check("Ollama running with at least one model", ollama_ok)
+    passed += p; failed += f; warned += w
+
+    # 6. keyring has an "anthropic" entry (warning only)
+    keyring_ok = False
+    try:
+        import keyring as kr
+        val = kr.get_password("jarvis", "anthropic")
+        keyring_ok = val is not None
+    except Exception:
+        pass
+    p, f, w = check("keyring has 'anthropic' entry", keyring_ok, warn_only=True)
+    passed += p; failed += f; warned += w
+
+    # 7. Anthropic key expiry within 7 days (warning only)
+    expiry_ok = True
+    if config and "anthropic_key_expires" in config:
+        try:
+            expiry = datetime.date.fromisoformat(str(config["anthropic_key_expires"]))
+            days_left = (expiry - datetime.date.today()).days
+            if days_left < 7:
+                expiry_ok = False
+        except Exception:
+            expiry_ok = False
+    p, f, w = check("Anthropic key not expiring within 7 days", expiry_ok, warn_only=True)
+    passed += p; failed += f; warned += w
+
+    print()
+    print(f"{passed} pass, {failed} fail" + (f", {warned} warn" if warned else ""))
+    return 1 if failed > 0 else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

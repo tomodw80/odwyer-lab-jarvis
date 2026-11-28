@@ -1,0 +1,27 @@
+# Jarvis configuration
+# Copy to config.yaml and customise. config.yaml is gitignored.
+# No secrets here — API keys are stored in Windows Credential Manager
+# under service "jarvis" and referenced by name.
+
+# Where Jarvis keeps its data (must be outside the repo).
+# Default: %USERPROFILE%\JarvisData
+data_dir: "%USERPROFILE%\\JarvisData"
+
+# AI brains available to Jarvis.
+# Each entry: name, provider, model id, privacy tier (local | cloud).
+# Third-party / uncensored brains are talk-only: no tools, no files,
+# no memory writes, no private data (Law 7).
+brains: []
+
+# Privacy rules — which content tags may leave the machine.
+# work: always local-only, no config can change this (Law 8).
+# personal: local-only by default; list allowed cloud brains below.
+privacy:
+  personal_allowed_cloud_brains: []
+
+# Spending guard-rail.
+monthly_spend_limit_eur: 10
+
+# Anthropic key expiry date (not a secret — just a reminder).
+# Preflight warns when it's within 7 days of expiring.
+anthropic_key_expires: "2027-02-26"
