@@ -52,6 +52,7 @@ class Brain:
     max_tokens: int = 16000
     effort: str | None = None  # anthropic only: output_config.effort
     think: bool | None = None  # ollama only: let the model think before answering
+    num_batch: int | None = None  # ollama only: prompt batch size; also where the SWA cache checkpoints land
     talk_only: bool = False
 
     @property
@@ -125,6 +126,7 @@ def _brain_from_entry(name: str, e: dict) -> Brain:
         max_tokens=int(e.get("max_tokens", 16000)),
         effort=e.get("effort"),
         think=e.get("think"),
+        num_batch=_num_batch(name, e.get("num_batch")),
         talk_only=bool(e.get("talk_only", False)) or provider == "openai_compatible",
     )
 
@@ -147,7 +149,23 @@ def _brain_from_entry(name: str, e: dict) -> Brain:
         raise ConfigError(f"brains.{name}.base_url is required for openai_compatible.")
     if provider != "ollama" and brain.fallback_model:
         raise ConfigError(f"brains.{name}.fallback_model is only supported for ollama brains.")
+    if provider != "ollama" and brain.num_batch is not None:
+        raise ConfigError(f"brains.{name}.num_batch is only supported for ollama brains.")
     return brain
+
+
+def _num_batch(name: str, value) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ConfigError(f"brains.{name}.num_batch must be a whole number above 0, like 128.")
+    return value
+
+
+def _ollama_options(brain: Brain) -> dict:
+    """Load options sent on every Ollama call, warm-up included: Ollama reloads the model
+    whenever these change, so warm-up and chat must agree."""
+    return {"num_batch": brain.num_batch} if brain.num_batch else {}
 
 
 @dataclass
@@ -390,6 +408,8 @@ def send(
 
 def _ollama_chat(http: httpx.Client, brain: Brain, model: str, msgs: list[dict]) -> httpx.Response:
     body = {"model": model, "messages": msgs, "stream": False, "keep_alive": KEEP_ALIVE}
+    if _ollama_options(brain):
+        body["options"] = _ollama_options(brain)
     if brain.think is not None:
         body["think"] = brain.think
     try:
@@ -409,7 +429,10 @@ def warm_up(brain: Brain, status: LiveStatus | None = None, *, http: httpx.Clien
 
     def load(model: str) -> httpx.Response:
         try:
-            return http.post(f"{_ollama_url(brain)}/api/generate", json={"model": model, "keep_alive": KEEP_ALIVE})
+            body = {"model": model, "keep_alive": KEEP_ALIVE}
+            if _ollama_options(brain):
+                body["options"] = _ollama_options(brain)
+            return http.post(f"{_ollama_url(brain)}/api/generate", json=body)
         except httpx.HTTPError as exc:
             raise BrainError(f"Ollama isn't answering at {_ollama_url(brain)} ({type(exc).__name__}).")
 

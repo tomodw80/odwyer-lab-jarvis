@@ -401,6 +401,46 @@ def test_local_requests_keep_the_model_loaded_for_30_minutes():
     assert seen[0]["keep_alive"] == "30m"
 
 
+def test_num_batch_goes_to_chat_warm_up_and_fallback_alike():
+    """Ollama reloads the model when load options change, so warm-up, chat and the memory
+    fallback must all send the same num_batch (it decides where gemma4's cache checkpoints land)."""
+    from core.brains import warm_up
+    seen = []
+
+    def handler(req):
+        body = json.loads(req.content)
+        seen.append(body)
+        if req.url.path == "/api/generate":
+            return httpx.Response(200, json={"model": body["model"], "done": True})
+        return _ollama_ok([], model="qwen3.5:4b")(req)
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    brain = _brain(num_batch=128)
+    warm_up(brain, LiveStatus(ok=True), http=http)
+    send(brain, [{"role": "user", "content": "hi"}], status=LiveStatus(ok=True, fallback_ok=True), http=http)
+    assert len(seen) == 3 and all(b["options"] == {"num_batch": 128} for b in seen)
+
+
+def test_no_num_batch_sends_no_options():
+    seen = []
+    http = httpx.Client(transport=httpx.MockTransport(_ollama_ok(seen)))
+    send(_brain(), [{"role": "user", "content": "hi"}], status=LiveStatus(ok=True), http=http)
+    assert "options" not in seen[0]
+
+
+@pytest.mark.parametrize("value", [0, -5, "128", True, 12.5])
+def test_bad_num_batch_is_a_config_error(value):
+    from core.brains import _brain_from_entry
+    with pytest.raises(ConfigError, match="num_batch"):
+        _brain_from_entry("local", {"provider": "ollama", "model": "m", "num_batch": value})
+
+
+def test_num_batch_is_ollama_only():
+    from core.brains import _brain_from_entry
+    with pytest.raises(ConfigError, match="only supported for ollama"):
+        _brain_from_entry("cloud", {"provider": "anthropic", "model": "m", "num_batch": 128})
+
+
 def test_warm_up_loads_the_model_without_asking_anything():
     from core.brains import warm_up
     seen = []

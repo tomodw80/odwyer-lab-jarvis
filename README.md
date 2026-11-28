@@ -87,9 +87,19 @@ Measured with `scripts\bench_local.py` (Core Ultra 5 125H, Vulkan on, ~740-token
 | Writing speed | ~9 tok/s | ~5.5 tok/s |
 | ~300-word answer | 50 s (403 tok) | 59 s (280 tok) |
 
-On this hardware neither model reused the cached persona once the question changed: every new
-question re-reads the whole system prompt, so a shorter persona makes every reply faster.
 Writing speed is the bottleneck for long answers. Keep spoken replies short.
+
+**Why gemma4 re-reads the prompt, and `num_batch: 128`.** gemma4 uses sliding-window attention, so
+Ollama's llama-server can't rewind its cache to any token. It can only go back to saved checkpoints,
+and it saves those at two places: one batch (`num_batch`, 512 by default) before the end of the
+prompt, and 4 tokens before the end. A new question always differs after the last one, so with 512
+the cache restarts at token ~285 of ~800, and each new question re-reads ~513 tokens (~8 s). With
+`num_batch: 128` (set on the local brain) it restarts at ~669 and re-reads ~130 tokens (~3.5 s).
+The first question after a load gets slower, ~13-16 s to read the prompt instead of ~11 s. 64
+won't load (gemma4's image encoder needs more), and 128 caps each image at 128 tokens, so revisit
+it when Jarvis starts sending images. The persona ends at token ~695, ahead of the clock, the
+brain line and the question. With `num_batch: 128`, its length only changes the first question:
+about 1.6-2 s per 100 tokens.
 
 **The local brain is `gemma4:12b`, with `qwen3.5:4b` as the fallback** (decided 2026-11-28, after
 `bench_tools.py` and `bench_invention.py`). It is slower than qwen3.5:9b, as the table shows, but it

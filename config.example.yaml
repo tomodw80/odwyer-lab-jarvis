@@ -21,6 +21,9 @@ data_dir: "%USERPROFILE%\\JarvisData"
 #   max_tokens:     reply cap (thinking counts toward it on Claude, so don't set it low)
 #   effort:         anthropic only: low | medium | high | xhigh | max
 #   think:          ollama only: let the model think before answering
+#   num_batch:      ollama only: prompt batch size. 128 lets gemma4 reuse its cache up to ~130
+#                   tokens before the end of the prompt (512, the default, stops 512 before).
+#                   64 is too small for gemma4's image encoder and won't load.
 #   fallback_model: ollama only: used if the main model won't fit in memory (preflight fails if it's missing)
 #   talk_only:      law 7 brains (third-party, uncensored): no tools, public content only.
 #                   openai_compatible brains are always talk-only.
@@ -33,6 +36,7 @@ brains:
     allowed_tags: [public, personal, work]
     tools_allowed: true
     think: false
+    num_batch: 128
     price_usd_per_mtok: {in: 0, out: 0}
 
   cloud_fast:
