@@ -123,6 +123,27 @@ def main():
     p, f, w = check("Ollama running with at least one model", ollama_ok)
     passed += p; failed += f; warned += w
 
+    # 5b. Every brain on the shelf answers: provider reachable, key accepted, model id live
+    #     (law 3). Free: lists models, sends no prompt.
+    try:
+        sys.path.insert(0, str(repo_dir))
+        from core.config import load_config
+        from core.brains import load_shelf, verify_shelf, ping
+        cfg = load_config(repo_dir / "config.yaml")
+        if cfg.get("_migrated_from"):
+            check(f"config.yaml is shape v{cfg['_migrated_from']}, migrated in memory; "
+                  "update it from config.example.yaml", False, warn_only=True)
+            warned += 1
+        shelf = load_shelf(cfg)
+        statuses = verify_shelf(shelf)
+        for name, brain in shelf.brains.items():
+            ok, msg = ping(brain, statuses[name])
+            p, f, w = check(f"Brain {msg}", ok)
+            passed += p; failed += f; warned += w
+    except Exception as exc:
+        p, f, w = check(f"Brain shelf loads ({type(exc).__name__}: {exc})", False)
+        passed += p; failed += f; warned += w
+
     # 6. keyring has an "anthropic" entry (warning only)
     keyring_ok = False
     try:
