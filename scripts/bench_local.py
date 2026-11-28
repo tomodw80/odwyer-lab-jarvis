@@ -1,7 +1,8 @@
 """Benchmark the local Ollama models the way Jarvis calls them.
 
-For each model: three /api/chat calls with the persona as the system prompt
-(question A, question A again, then question B), timed from Ollama's own reply fields,
+For each model: four /api/chat calls with the persona as the system prompt
+(question A, question A again, question B, then a ~300-word answer to time writing speed),
+timed from Ollama's own reply fields,
 plus where the model ran (CPU/GPU split from /api/ps). Each model is unloaded afterwards.
 
     .venv\\Scripts\\python.exe scripts\\bench_local.py [--models a b] [--label cpu] [--json out.json]
@@ -31,6 +32,8 @@ QUESTIONS = [
     ("What is the capital of France? Answer in one sentence.", ("paris",)),
     ("What is the capital of France? Answer in one sentence.", ("paris",)),
     ("Name the three primary colours of paint, in one line.", ("red", "blue", "yellow")),
+    # Long answer: output tokens dominate, so this call measures writing speed.
+    ("Write about 300 words on how a fridge keeps food cold. Plain prose, no lists.", ("heat",)),
 ]
 
 
