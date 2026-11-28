@@ -5,8 +5,9 @@ Where things live (all under data_dir, outside the repo, law 10):
     notes/captures/         "remember that ..." notes, one dated file each
     work/notes/             work notes: always tagged work, whatever the note itself says (law 8)
     work/notes/captures/    "remember that ..." said with the work tag
-    memory.db               the index: every note split into chunks, each with its embedding,
-                            source path and privacy tag
+    memory.db               the index of public and personal notes: every note split into chunks,
+                            each with its embedding, source path and privacy tag
+    work/memory.db          the same for work notes, so all work data lives under work/ (law 10)
     models/                 the embedding model, fetched once with  python -m core.memory download
 
 How a question finds notes (recall):
@@ -25,6 +26,8 @@ Forgetting: a captured note goes to the Recycle Bin (law 5: Jarvis never deletes
 Work notes are the exception Tom set in law 10: forgetting one, after his yes, deletes it
 permanently, and work notes older than 30 days are deleted permanently unless they say
 "pinned: true". Expiries are logged by note id and count only.
+Both indexes use secure_delete, and every work deletion ends with the work index's WAL emptied,
+so deleted work text isn't left behind in the database files.
 
 Audit lines from here hold note ids and counts, never names or content (laws 10, 12).
 """
@@ -53,6 +56,7 @@ DEFAULT_TOP_K = 4
 # Measured on a live run against the starter notes; config.yaml memory.min_score can move it.
 DEFAULT_MIN_SCORE = 0.58
 WORK_EXPIRY_DAYS = 30  # law 10, not configurable
+WORK_ID_BASE = 1_000_000_000  # ids in the work index start above this, so an id names its index
 MAX_CHUNK_CHARS = 1400
 TITLE_BOOST_PER_WORD, TITLE_BOOST_MAX = 0.05, 0.15
 HEADING_BOOST_PER_WORD, HEADING_BOOST_MAX = 0.02, 0.06
@@ -403,12 +407,24 @@ CREATE INDEX IF NOT EXISTS chunks_note ON chunks(note_id);
 
 
 class Vault:
+    """Two indexes, one search.
+
+        data_dir/memory.db        public and personal notes
+        data_dir/work/memory.db   work notes, so all work data lives under data_dir/work (law 10)
+
+    Both run with secure_delete on, so deleted text is overwritten, not left in free pages. After
+    any work deletion the work index's WAL file is checkpointed and truncated, so no copy of the
+    deleted text is left there either. Work ids start at WORK_ID_BASE, so a note id alone says
+    which index it lives in.
+    """
+
     def __init__(self, data_dir: Path | str, embedder, *, audit=None, top_k: int = DEFAULT_TOP_K,
                  min_score: float = DEFAULT_MIN_SCORE, clock=None, recycler=None):
         self.data_dir = Path(data_dir)
         self.notes_dir = self.data_dir / "notes"
         self.work_dir = self.data_dir / "work" / "notes"
         self.db_path = self.data_dir / "memory.db"
+        self.work_db_path = self.data_dir / "work" / "memory.db"
         self.embedder = embedder
         self.audit = audit
         self.top_k = top_k
@@ -416,34 +432,98 @@ class Vault:
         self.clock = clock or (lambda: datetime.datetime.now().astimezone())
         self.recycler = recycler or send_to_recycle_bin
         self._lock = threading.RLock()
-        self._db: sqlite3.Connection | None = None
+        self._main: sqlite3.Connection | None = None
+        self._work: sqlite3.Connection | None = None
 
-    # -- the index ---------------------------------------------------------
+    # -- the two indexes ---------------------------------------------------
+
+    @staticmethod
+    def _connect(path: Path, id_base: int) -> sqlite3.Connection:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(path, check_same_thread=False)
+            db.execute("PRAGMA foreign_keys = ON")
+            db.execute("PRAGMA secure_delete = ON")  # deleted text is zeroed, never left in free pages
+            db.execute("PRAGMA journal_mode = WAL")
+            db.executescript(_SCHEMA)
+            for table in ("notes", "chunks"):
+                db.execute("INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? WHERE NOT EXISTS "
+                           "(SELECT 1 FROM sqlite_sequence WHERE name = ?)", (table, id_base, table))
+            db.commit()
+            return db
+        except sqlite3.Error as exc:
+            raise MemoryError(f"can't open {path.name} ({type(exc).__name__}: {exc})") from exc
+
+    def _open(self) -> None:
+        if self._main is None or self._work is None:
+            main = self._main or self._connect(self.db_path, 0)
+            work = self._work or self._connect(self.work_db_path, WORK_ID_BASE)
+            self._main, self._work = main, work
+            self._move_work_out_of_main()
 
     def db(self) -> sqlite3.Connection:
-        if self._db is None:
-            try:
-                self.data_dir.mkdir(parents=True, exist_ok=True)
-                db = sqlite3.connect(self.db_path, check_same_thread=False)
-                db.execute("PRAGMA foreign_keys = ON")
-                db.execute("PRAGMA journal_mode = WAL")
-                db.executescript(_SCHEMA)
-                db.commit()
-            except sqlite3.Error as exc:
-                raise MemoryError(f"can't open {self.db_path.name} ({type(exc).__name__}: {exc})") from exc
-            self._db = db
-        return self._db
+        """The public and personal index."""
+        with self._lock:
+            self._open()
+            return self._main
+
+    def work_db(self) -> sqlite3.Connection:
+        """The work index, under data_dir/work (law 10)."""
+        with self._lock:
+            self._open()
+            return self._work
+
+    def _db_for_tag(self, tag: str) -> sqlite3.Connection:
+        return self.work_db() if tag == "work" else self.db()
+
+    def _db_for_id(self, note_id: int) -> sqlite3.Connection:
+        return self.work_db() if int(note_id) > WORK_ID_BASE else self.db()
+
+    def _move_work_out_of_main(self) -> None:
+        """First start after the split: work rows in the main index move to the work index, and
+        the main file is rebuilt once so nothing deleted before secure_delete was on survives."""
+        main, work = self._main, self._work
+        rows = main.execute("SELECT id, path, tag, title, sha, created, pinned FROM notes WHERE tag = 'work'").fetchall()
+        for old_id, *note in rows:
+            work.execute("DELETE FROM notes WHERE path = ?", (note[0],))  # a stale copy from an interrupted move
+            new_id = work.execute("INSERT INTO notes (path, tag, title, sha, created, pinned) "
+                                  "VALUES (?, ?, ?, ?, ?, ?)", note).lastrowid
+            work.executemany("INSERT INTO chunks (note_id, n, heading, text, flagged, vec) VALUES (?, ?, ?, ?, ?, ?)",
+                             [(new_id, *c) for c in main.execute(
+                                 "SELECT n, heading, text, flagged, vec FROM chunks WHERE note_id = ?", (old_id,))])
+        model = main.execute("SELECT value FROM meta WHERE key = 'model'").fetchone()
+        if rows and model:
+            work.execute("INSERT OR IGNORE INTO meta VALUES ('model', ?)", model)
+        work.commit()
+        if rows:
+            main.execute("DELETE FROM notes WHERE tag = 'work'")
+            main.commit()
+            self._audit("moved_to_work_index", count=len(rows))
+        if rows or main.execute("SELECT value FROM meta WHERE key = 'work_split'").fetchone() is None:
+            main.execute("VACUUM")  # rewrites the file: free pages from before secure_delete are gone
+            main.execute("INSERT OR REPLACE INTO meta VALUES ('work_split', '1')")
+            main.commit()
+            main.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def _scrub_work(self) -> None:
+        """After a work deletion: copy the zeroed pages into the file and empty the WAL (law 10)."""
+        busy, _, _ = self.work_db().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy:
+            raise MemoryError("the work index is busy, so its log couldn't be emptied yet")
 
     def close(self) -> None:
         with self._lock:
-            if self._db is not None:
-                self._db.close()
-                self._db = None
+            for db in (self._main, self._work):
+                if db is not None:
+                    db.close()
+            self._main = self._work = None
 
     def counts(self) -> tuple[int, int]:
-        db = self.db()
-        return (db.execute("SELECT COUNT(*) FROM notes").fetchone()[0],
-                db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+        notes = chunks = 0
+        for db in (self.db(), self.work_db()):
+            notes += db.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+            chunks += db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        return notes, chunks
 
     def _files(self) -> dict[str, tuple[Path, bool]]:
         """Every .md note on disk: rel path -> (path, in the work folder). Hidden names skipped."""
@@ -461,8 +541,13 @@ class Vault:
         return out
 
     def _index_note(self, note: Note, sha: str) -> tuple[int, int, int]:
-        """(re)write one note's rows. Returns (note id, chunks, flagged)."""
-        db = self.db()
+        """(re)write one note's rows in the index its tag belongs to. Returns (note id, chunks, flagged)."""
+        db = self._db_for_tag(note.tag)
+        other = self.db() if db is self.work_db() else self.work_db()
+        if other.execute("DELETE FROM notes WHERE path = ?", (note.rel,)).rowcount:
+            other.commit()  # the note's tag changed: it moves index
+            if other is self.work_db():
+                self._scrub_work()
         chunks = chunk_note(note.body)
         vecs = self.embedder.passages([f"{note.title} > {c.heading}\n{c.text}" if c.heading
                                        else f"{note.title}\n{c.text}" for c in chunks]) if chunks else []
@@ -486,54 +571,72 @@ class Vault:
         return note_id, len(chunks), flagged
 
     def sync(self) -> SyncReport:
-        """Bring the index in line with the folder: new and changed notes in, missing ones out,
+        """Bring the indexes in line with the folders: new and changed notes in, missing ones out,
         expired work notes deleted. Notes whose text hasn't changed aren't embedded again."""
         with self._lock:
             report = SyncReport()
-            db = self.db()
-            if db.execute("SELECT value FROM meta WHERE key='model'").fetchone() != (self.embedder.model_name,):
-                db.execute("DELETE FROM notes")  # a different model's vectors don't compare
-                db.execute("INSERT OR REPLACE INTO meta VALUES ('model', ?)", (self.embedder.model_name,))
-            known = dict(db.execute("SELECT path, sha FROM notes").fetchall())
+            main, work = self.db(), self.work_db()
+            for db in (main, work):
+                if db.execute("SELECT value FROM meta WHERE key='model'").fetchone() != (self.embedder.model_name,):
+                    db.execute("DELETE FROM notes")  # a different model's vectors don't compare
+                    db.execute("INSERT OR REPLACE INTO meta VALUES ('model', ?)", (self.embedder.model_name,))
+            known = {}
+            for db in (main, work):
+                known.update({p: (s, db) for p, s in db.execute("SELECT path, sha FROM notes")})
             files = self._files()
+            work_deleted = False
             for rel in set(known) - set(files):
+                db = known[rel][1]
                 db.execute("DELETE FROM notes WHERE path = ?", (rel,))
+                work_deleted |= db is work
                 report.removed += 1
-            for rel, (path, work) in sorted(files.items()):
+            for rel, (path, in_work) in sorted(files.items()):
                 try:
+                    note = read_note(path, rel, in_work)
                     data = path.read_bytes()
-                except OSError:
+                except (OSError, UnicodeDecodeError):
                     continue
                 sha = hashlib.sha256(data).hexdigest()
-                if known.get(rel) == sha:
+                if rel in known and known[rel][0] == sha:
                     continue
-                self._index_note(read_note(path, rel, work), sha)
+                work_deleted |= rel in known and known[rel][1] is work  # old work chunks replaced
+                self._index_note(note, sha)
                 if rel in known:
                     report.updated += 1
                 else:
                     report.added += 1
-            db.commit()
+            main.commit()
+            work.commit()
+            if work_deleted:
+                self._scrub_work()
             # After indexing, so every expired note has an id for the audit line.
             report.expired = self.expire_work()
             report.notes, report.chunks = self.counts()
-            report.flagged = db.execute("SELECT COUNT(*) FROM chunks WHERE flagged = 1").fetchone()[0]
+            report.flagged = sum(db.execute("SELECT COUNT(*) FROM chunks WHERE flagged = 1").fetchone()[0]
+                                 for db in (main, work))
             return report
 
     # -- recall ------------------------------------------------------------
 
     def search(self, query: str, allowed_tags, *, k: int | None = None, min_score: float | None = None,
                captures_only: bool = False) -> list[Hit]:
-        """Best chunks by meaning, title words boosted, only from notes with an allowed tag."""
+        """Best chunks by meaning, title words boosted, only from notes with an allowed tag.
+        The work index is only opened for a search that is allowed work."""
         allowed = [t for t in TAGS if t in set(allowed_tags)]
         if not allowed or not query.strip():
             return []
         with self._lock:
-            sql = ("SELECT c.id, n.id, n.path, n.title, c.heading, n.tag, c.text, c.flagged, n.created, c.vec "
-                   "FROM chunks c JOIN notes n ON n.id = c.note_id "
-                   f"WHERE n.tag IN ({','.join('?' * len(allowed))})")
-            if captures_only:
-                sql += " AND n.path LIKE '%/captures/%'"
-            rows = self.db().execute(sql, allowed).fetchall()
+            rows = []
+            for db, tags in ((self.db(), [t for t in allowed if t != "work"]),
+                             (self.work_db(), [t for t in allowed if t == "work"])):
+                if not tags:
+                    continue
+                sql = ("SELECT c.id, n.id, n.path, n.title, c.heading, n.tag, c.text, c.flagged, n.created, c.vec "
+                       "FROM chunks c JOIN notes n ON n.id = c.note_id "
+                       f"WHERE n.tag IN ({','.join('?' * len(tags))})")
+                if captures_only:
+                    sql += " AND n.path LIKE '%/captures/%'"
+                rows += db.execute(sql, tags).fetchall()
             if not rows:
                 return []
             q = self.embedder.query(query)
@@ -594,11 +697,12 @@ class Vault:
                 raise MemoryError("the note on disk doesn't match what I wrote")
             sha = hashlib.sha256(data).hexdigest()
             rel = path.relative_to(self.data_dir).as_posix()
+            db = self._db_for_tag(tag)
             try:
                 note_id, chunks, flagged = self._index_note(read_note(path, rel, tag == "work"), sha)
-                self.db().commit()
+                db.commit()
             except Exception as exc:
-                self.db().rollback()
+                db.rollback()
                 path.unlink(missing_ok=True)  # an unfindable note would be a broken promise
                 raise MemoryError(f"I wrote the note but couldn't index it ({type(exc).__name__}), "
                                   "so I took it back out") from exc
@@ -609,11 +713,11 @@ class Vault:
     # -- forget ------------------------------------------------------------
 
     def note(self, note_id: int) -> dict | None:
-        row = self.db().execute("SELECT id, path, tag, title, sha FROM notes WHERE id = ?",
-                                (int(note_id),)).fetchone()
+        db = self._db_for_id(note_id)
+        row = db.execute("SELECT id, path, tag, title, sha FROM notes WHERE id = ?", (int(note_id),)).fetchone()
         if not row:
             return None
-        text = "\n\n".join(t for (t,) in self.db().execute(
+        text = "\n\n".join(t for (t,) in db.execute(
             "SELECT text FROM chunks WHERE note_id = ? ORDER BY n", (row[0],)))
         return {"id": row[0], "rel": row[1], "tag": row[2], "title": row[3], "sha": row[4], "text": text}
 
@@ -648,43 +752,46 @@ class Vault:
                 how = "moved to the Recycle Bin"
             if path.exists():
                 raise MemoryError("the file is still there after removing it")
-            self.db().execute("DELETE FROM notes WHERE id = ?", (note_id,))
-            self.db().commit()
+            db = self._db_for_id(note_id)
+            db.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+            db.commit()
             if n["tag"] == "work":
+                self._scrub_work()
                 return f"work note {note_id} {how}, removed from the index"
             return f"{n['rel']} (sha256 {sha[:16]}) {how}, removed from the index"
 
     # -- work expiry (law 10) ---------------------------------------------
 
     def expire_work(self) -> int:
-        """Delete work notes older than 30 days, unless pinned. Logged by note id and count only."""
-        if not self.work_dir.exists():
-            return 0
-        cutoff = self.clock() - datetime.timedelta(days=WORK_EXPIRY_DAYS)
-        db = self.db()
-        ids = dict(db.execute("SELECT path, id FROM notes WHERE tag = 'work'").fetchall())
-        expired = 0
-        for p in self.work_dir.rglob("*.md"):
-            rel = p.relative_to(self.data_dir).as_posix()
-            try:
-                note = read_note(p, rel, True)
-                born = note.created or datetime.datetime.fromtimestamp(p.stat().st_mtime).astimezone()
-            except OSError:
-                continue
-            if note.pinned or born > cutoff:
-                continue
-            try:
-                p.unlink()
-            except OSError:
-                self._audit("expiry_failed", note=ids.get(rel))
-                continue
-            db.execute("DELETE FROM notes WHERE path = ?", (rel,))
-            self._audit("expired", note=ids.get(rel))
-            expired += 1
-        db.commit()
-        if expired:
-            self._audit("expiry_run", count=expired)
-        return expired
+        """Delete work notes older than 30 days, unless pinned. Logged by note id and count only.
+
+        Age comes from the note's created: line, or the file's modified time if it has none."""
+        with self._lock:
+            cutoff = self.clock() - datetime.timedelta(days=WORK_EXPIRY_DAYS)
+            db = self.work_db()
+            expired = 0
+            for rel, note_id in db.execute("SELECT path, id FROM notes").fetchall():
+                p = self.data_dir / rel
+                try:
+                    note = read_note(p, rel, True)
+                    born = note.created or datetime.datetime.fromtimestamp(p.stat().st_mtime).astimezone()
+                except OSError:
+                    continue  # already gone: the next sync takes it out of the index
+                if note.pinned or born > cutoff:
+                    continue
+                try:
+                    p.unlink()
+                except OSError:
+                    self._audit("expiry_failed", note=note_id)
+                    continue
+                db.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+                self._audit("expired", note=note_id)
+                expired += 1
+            db.commit()
+            if expired:
+                self._scrub_work()
+                self._audit("expiry_run", count=expired)
+            return expired
 
     def _audit(self, action: str, **fields) -> None:
         if self.audit is None:

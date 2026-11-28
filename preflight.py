@@ -224,9 +224,13 @@ def main():
         from core.config import data_dir as resolve_data_dir, load_config as _load
         cfg = _load(repo_dir / "config.yaml")
         vault = memory.from_config(cfg)
-        notes, chunks = vault.counts()
+        notes, chunks = vault.counts()  # first open also moves any work rows into work/memory.db
+        for db in (vault.db(), vault.work_db()):
+            if db.execute("PRAGMA secure_delete").fetchone() != (1,):
+                raise RuntimeError("secure_delete is off")
         vault.close()
-        p, f, w = check(f"memory.db opens ({notes} note(s), {chunks} chunk(s) indexed)", True)
+        p, f, w = check(f"memory.db and work/memory.db open, secure_delete on ({notes} note(s), "
+                        f"{chunks} chunk(s) indexed)", True)
     except Exception as exc:
         vault = None
         p, f, w = check(f"memory.db opens ({type(exc).__name__}: {exc})", False)

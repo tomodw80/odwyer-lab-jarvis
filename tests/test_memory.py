@@ -125,13 +125,26 @@ def test_sync_only_embeds_what_changed(tmp_path, vault):
     assert not vault.search("moon orbits", ["public"])
 
 
-def test_index_lives_in_memory_db_with_path_and_tag(vault, tmp_path):
+def _rows(path):
     import sqlite3
-    rows = sqlite3.connect(tmp_path / "memory.db").execute(
-        "SELECT n.path, n.tag, COUNT(c.id) FROM notes n JOIN chunks c ON c.note_id = n.id GROUP BY n.id ORDER BY n.path"
-    ).fetchall()
-    assert rows == [("notes/kit.md", "personal", 2), ("notes/public-facts.md", "public", 1),
-                    ("work/notes/rota.md", "work", 1)]
+    db = sqlite3.connect(path)
+    try:
+        return db.execute("SELECT n.path, n.tag, COUNT(c.id) FROM notes n JOIN chunks c ON c.note_id = n.id "
+                          "GROUP BY n.id ORDER BY n.path").fetchall()
+    finally:
+        db.close()
+
+
+def test_work_notes_have_their_own_index_under_work(vault, tmp_path):
+    assert _rows(tmp_path / "memory.db") == [("notes/kit.md", "personal", 2), ("notes/public-facts.md", "public", 1)]
+    assert _rows(tmp_path / "work" / "memory.db") == [("work/notes/rota.md", "work", 1)]
+    (hit,) = vault.search("night porter rota", ["work"])
+    assert hit.note_id > memory.WORK_ID_BASE and vault.note(hit.note_id)["rel"] == "work/notes/rota.md"
+
+
+def test_both_indexes_overwrite_deleted_text(vault):
+    assert vault.db().execute("PRAGMA secure_delete").fetchone() == (1,)
+    assert vault.work_db().execute("PRAGMA secure_delete").fetchone() == (1,)
 
 
 # ---------------------------------------------------------------- recall
@@ -410,3 +423,70 @@ def test_the_real_model_matches_by_meaning_not_words(tmp_path):
     v.capture("Lasagne is my favourite dinner.", "personal")
     (top, _) = v.search("which notebook computer do I use", ["personal"], k=2)
     assert "ThinkPad" in top.text
+
+
+# ---------------------------------------------------------------- work text leaves nothing behind (law 10)
+
+MARKER = "ZQX-MARKER-7f3a9c-ONLY-HERE"
+
+
+def _bytes_of(*paths):
+    return b"".join(p.read_bytes() for p in paths if p.exists())
+
+
+def _index_files(tmp_path):
+    work_db, main_db = tmp_path / "work" / "memory.db", tmp_path / "memory.db"
+    return [work_db, Path(f"{work_db}-wal"), main_db, Path(f"{main_db}-wal")]
+
+
+def test_an_expired_work_note_leaves_no_trace_in_any_index_file(tmp_path):
+    v = Vault(tmp_path, FakeEmbedder(), clock=lambda: NOW, min_score=0.2)
+    v.capture("keep this personal note", "personal")
+    got = v.capture(f"flat 9 resident note {MARKER} with a long tail " + "padding " * 200, "work")
+    files = _index_files(tmp_path)
+    assert MARKER.encode() in _bytes_of(*files[:2])  # the test can see it while it's there
+    v.clock = lambda: NOW + datetime.timedelta(days=31)
+    assert v.expire_work() == 1
+    assert not (tmp_path / got.rel).exists()
+    assert MARKER.encode() not in _bytes_of(*files)
+    v.close()  # and after the connections close too
+    assert MARKER.encode() not in _bytes_of(*files)
+
+
+def test_the_pinned_work_note_survives_the_scrub(tmp_path):
+    old = (NOW - datetime.timedelta(days=60)).isoformat()
+    write(tmp_path / "work" / "notes" / "plan.md", f"---\ncreated: '{old}'\npinned: true\n---\n# Plan\n\nfire plan {MARKER}")
+    write(tmp_path / "work" / "notes" / "old.md", f"---\ncreated: '{old}'\n---\n# Old\n\ngone soon")
+    v = Vault(tmp_path, FakeEmbedder(), clock=lambda: NOW, min_score=0.2)
+    assert v.sync().expired == 1
+    assert v.search(f"fire plan {MARKER}", ["work"])[0].rel == "work/notes/plan.md"
+
+
+def test_a_forgotten_work_note_leaves_no_trace_either(tmp_path):
+    v = Vault(tmp_path, FakeEmbedder(), clock=lambda: NOW, min_score=0.2)
+    got = v.capture(f"boiler visit {MARKER}", "work")
+    v.forget(got.note_id, got.sha)
+    files = _index_files(tmp_path)
+    assert files[1].stat().st_size == 0  # the work WAL was emptied
+    assert MARKER.encode() not in _bytes_of(*files)
+
+
+def test_work_rows_in_the_old_single_index_move_across_on_first_start(tmp_path):
+    import sqlite3
+    db = sqlite3.connect(tmp_path / "memory.db")  # how 1.4 left it: one index, work rows included
+    db.executescript(memory._SCHEMA)
+    db.execute("INSERT INTO meta VALUES ('model', 'fake-bow')")
+    for path, tag, text in (("notes/kit.md", "personal", "the router"), ("work/notes/rota.md", "work", MARKER)):
+        nid = db.execute("INSERT INTO notes (path, tag, title, sha, pinned) VALUES (?, ?, 'T', 'x', 0)",
+                         (path, tag)).lastrowid
+        db.execute("INSERT INTO chunks (note_id, n, heading, text, flagged, vec) VALUES (?, 0, '', ?, 0, ?)",
+                   (nid, text, FakeEmbedder().passages([text])[0].tobytes()))
+    db.commit()
+    db.close()
+    v = Vault(tmp_path, FakeEmbedder(), clock=lambda: NOW)
+    assert v.counts() == (2, 2)  # first start: opening the indexes moves the work rows
+    assert _rows(tmp_path / "memory.db") == [("notes/kit.md", "personal", 1)]
+    assert _rows(tmp_path / "work" / "memory.db") == [("work/notes/rota.md", "work", 1)]
+    v.close()
+    assert MARKER.encode() not in _bytes_of(*_index_files(tmp_path)[2:])
+    assert MARKER.encode() in (tmp_path / "work" / "memory.db").read_bytes()
