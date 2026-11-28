@@ -33,7 +33,7 @@ These laws apply to every change. If a request conflicts with one, stop and say 
 
 ## Structure
 11. One skill = one MCP server under skills/. Skills never import each other; they talk through the core.
-12. Every tool call is written to the audit log (data/audit/*.jsonl): time, tool, tier, inputs summary, result, receipt.
+12. Every tool call and every brain call is written to the audit log (data/audit/*.jsonl): time, tool or brain, tier or tag, model id, tokens, cost, result, receipt. Never message content.
 13. Config shape changes are versioned and migrated, never silently broken.
 
 ## Done means done
