@@ -187,6 +187,34 @@ def main():
     p, f, w = check(hk_msg, hk_ok)
     passed += p; failed += f; warned += w
 
+    # Desktop app loads, and the core's websocket binds 127.0.0.1 and nothing else
+    try:
+        import asyncio
+        import app.controller, app.link, app.tray, app.window  # noqa: F401
+        from core.server import HOST, Server
+
+        class _NoCore:
+            def note(self, *a, **k):
+                pass
+
+        async def _bind():
+            server = Server(_NoCore(), "p" * 43)
+            await server.start()
+            addrs = server.addresses
+            await server.close()
+            return addrs
+
+        addrs = asyncio.run(_bind())
+        ws_ok = bool(addrs) and all(a[0] == HOST for a in addrs)
+        script_ok = (repo_dir / "scripts" / "run-jarvis.ps1").exists()
+        ws_msg = (f"App loads, core websocket binds {HOST} only, scripts/run-jarvis.ps1 present"
+                  if ws_ok and script_ok else f"App/websocket check: bound {addrs}, script {script_ok}")
+        ws_ok = ws_ok and script_ok
+    except Exception as exc:
+        ws_ok, ws_msg = False, f"App/websocket check ({type(exc).__name__}: {exc})"
+    p, f, w = check(ws_msg, ws_ok)
+    passed += p; failed += f; warned += w
+
     # 6. keyring has an "anthropic" entry (warning only)
     keyring_ok = False
     try:

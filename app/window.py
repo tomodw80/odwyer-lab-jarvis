@@ -1,0 +1,364 @@
+"""The main window: chat panel, status line, brain badge, privacy tag picker, spend meter,
+and confirmation cards for ACT-tier actions.
+
+Everything a brain or a tool says is shown as plain text, never as HTML, so a reply can't
+draw buttons, links or images of its own into the window (law 4).
+"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtWidgets import (
+    QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow, QPlainTextEdit, QProgressBar,
+    QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+)
+
+from app.style import STATE_COLOURS, TAG_COLOURS, make_icon
+from core.brains import TAGS
+
+STATE_TEXT = {
+    "starting": "Starting the core...",
+    "idle": "Idle",
+    "thinking": "Thinking...",
+    "acting": "Acting...",
+    "waiting": "Waiting for your OK",
+    "offline": "Core offline",
+}
+TAG_HELP = {
+    "public": "public: may go to a cloud brain",
+    "personal": "personal: stays on this machine unless config.yaml names a cloud brain for it",
+    "work": "work: never leaves this machine",
+}
+
+
+def _label(text: str, name: str, selectable: bool = False) -> QLabel:
+    lab = QLabel(text)
+    lab.setObjectName(name)
+    lab.setTextFormat(Qt.TextFormat.PlainText)
+    lab.setWordWrap(True)
+    if selectable:
+        lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    return lab
+
+
+class Bubble(QFrame):
+    def __init__(self, who: str, text: str, meta: str = ""):
+        super().__init__()
+        self.setObjectName(f"bubble_{who}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(4)
+        self.body = _label(text, "body", selectable=True)
+        lay.addWidget(self.body)
+        if meta:
+            self.meta = _label(meta, "meta", selectable=True)
+            lay.addWidget(self.meta)
+
+
+class ApprovalCard(QFrame):
+    """An ACT-tier action waiting for Tom: what, where, which data, and Approve / Deny."""
+
+    approved = Signal(str)
+    denied = Signal(str)
+
+    def __init__(self, msg: dict):
+        super().__init__()
+        self.setObjectName("card")
+        self.approval_id = str(msg.get("id"))
+        self.remaining = int(msg.get("seconds") or 60)
+        self.open = True
+        grid = QGridLayout(self)
+        grid.setContentsMargins(14, 10, 14, 10)
+        grid.setHorizontalSpacing(12)
+        grid.addWidget(_label(f"Jarvis wants to act ({msg.get('tool')}, ACT tier)", "card_title"), 0, 0, 1, 2)
+        for row, (key, value) in enumerate((("What", msg.get("action")), ("Where", msg.get("target")),
+                                            ("Data", msg.get("data"))), start=1):
+            grid.addWidget(_label(key, "card_key"), row, 0, Qt.AlignmentFlag.AlignTop)
+            grid.addWidget(_label(str(value or "-"), "body", selectable=True), row, 1)
+        grid.setColumnStretch(1, 1)
+        buttons = QHBoxLayout()
+        self.state = _label("", "card_state")
+        buttons.addWidget(self.state, 1)
+        self.deny_btn = QPushButton("Deny")
+        self.deny_btn.setObjectName("deny")
+        self.approve_btn = QPushButton("Approve")
+        self.approve_btn.setObjectName("approve")
+        buttons.addWidget(self.deny_btn)
+        buttons.addWidget(self.approve_btn)
+        grid.addLayout(buttons, 4, 0, 1, 2)
+        self.approve_btn.clicked.connect(self._approve)
+        self.deny_btn.clicked.connect(self._deny)
+        self._timer = QTimer(self, interval=1000)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+        self._show_remaining()
+
+    def _show_remaining(self) -> None:
+        self.state.setText(f"This yes covers this one action only. {self.remaining} s left to decide.")
+
+    def _tick(self) -> None:
+        self.remaining -= 1
+        if self.remaining <= 0:
+            self.close_card("Expired: not approved in time, so nothing was done.")
+        else:
+            self._show_remaining()
+
+    def _approve(self) -> None:
+        if self.open:
+            self.close_card("Approved. Running...")
+            self.approved.emit(self.approval_id)
+
+    def _deny(self) -> None:
+        if self.open:
+            self.close_card("Denied. Nothing was done.")
+            self.denied.emit(self.approval_id)
+
+    def close_card(self, text: str) -> None:
+        self.open = False
+        self._timer.stop()
+        self.approve_btn.setEnabled(False)
+        self.deny_btn.setEnabled(False)
+        self.state.setText(text)
+        self.setProperty("done", True)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+
+class Composer(QPlainTextEdit):
+    """Enter sends, Shift+Enter makes a new line."""
+
+    submitted = Signal()
+
+    def keyPressEvent(self, event):  # noqa: N802 - Qt name
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self.submitted.emit()
+            return
+        super().keyPressEvent(event)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, controller):
+        super().__init__()
+        self.controller = controller
+        self.cards: dict[str, ApprovalCard] = {}
+        self.setWindowTitle("Jarvis")
+        self.setWindowIcon(make_icon())
+        self.resize(760, 680)
+        self.setMinimumSize(420, 420)
+        self._told_about_tray = False
+
+        root = QWidget(objectName="root")
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.setCentralWidget(root)
+
+        # header: status line, brain badge, spend meter, stand down
+        header = QFrame(objectName="header")
+        h = QHBoxLayout(header)
+        h.setContentsMargins(14, 8, 14, 8)
+        h.setSpacing(10)
+        self.dot = QLabel("●")
+        self.status_label = _label("", "status")
+        self.status_label.setWordWrap(False)
+        h.addWidget(self.dot)
+        h.addWidget(self.status_label)
+        h.addStretch(1)
+        self.badge = _label("no reply yet", "badge")
+        self.badge.setWordWrap(False)
+        self.badge.setToolTip("The brain that really answered, and the model id read from its reply.")
+        h.addWidget(self.badge)
+        meter_box = QVBoxLayout()
+        meter_box.setSpacing(2)
+        self.meter_label = _label("EUR -", "meter")
+        self.meter_label.setWordWrap(False)
+        self.meter_bar = QProgressBar()
+        self.meter_bar.setRange(0, 1000)
+        self.meter_bar.setTextVisible(False)
+        meter_box.addWidget(self.meter_label)
+        meter_box.addWidget(self.meter_bar)
+        h.addLayout(meter_box)
+        self.standdown_btn = QPushButton("Stand down")
+        self.standdown_btn.setObjectName("standdown")
+        self.standdown_btn.setToolTip("Stops everything at once (same as Ctrl+Alt+Esc or typing \"stand down\").")
+        self.standdown_btn.clicked.connect(lambda: self.controller.stand_down("window"))
+        h.addWidget(self.standdown_btn)
+        outer.addWidget(header)
+
+        # transcript
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inner = QWidget(objectName="transcript")
+        self.items = QVBoxLayout(inner)
+        self.items.setContentsMargins(16, 14, 16, 14)
+        self.items.setSpacing(10)
+        self.items.addStretch(1)
+        self.scroll.setWidget(inner)
+        outer.addWidget(self.scroll, 1)
+
+        # composer: tag picker, text box, send
+        composer = QFrame(objectName="composer")
+        c = QHBoxLayout(composer)
+        c.setContentsMargins(14, 10, 14, 10)
+        c.setSpacing(10)
+        self.tag = QComboBox()
+        for t in TAGS:
+            self.tag.addItem(t, t)
+            self.tag.setItemData(self.tag.count() - 1, TAG_HELP[t], Qt.ItemDataRole.ToolTipRole)
+        self.tag.setCurrentIndex(TAGS.index("personal"))
+        self.tag.currentIndexChanged.connect(self._tag_changed)
+        c.addWidget(self.tag, 0, Qt.AlignmentFlag.AlignBottom)
+        self.input = Composer()
+        self.input.setPlaceholderText("Ask Jarvis.  \"stand down\" stops everything.  /selftest tries an ACT card.")
+        self.input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.input.setFixedHeight(self.input.fontMetrics().lineSpacing() * 3 + 20)
+        self.input.submitted.connect(self.send)
+        c.addWidget(self.input, 1)
+        self.send_btn = QPushButton("Send")
+        self.send_btn.setObjectName("send")
+        self.send_btn.clicked.connect(self.send)
+        c.addWidget(self.send_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        outer.addWidget(composer)
+
+        controller.status.connect(self.show_status)
+        controller.answer.connect(self.show_answer)
+        controller.refusal.connect(self.show_refusal)
+        controller.notice.connect(self.add_notice)
+        controller.approval.connect(self.add_card)
+        controller.tool_result.connect(self.show_tool_result)
+        controller.approvals_cleared.connect(self.clear_cards)
+        controller.meter.connect(self.show_meter)
+        self._tag_changed()
+        self.show_status(controller.state, controller.stopped)
+
+    # -- adding things to the transcript -----------------------------------
+
+    def _add(self, widget: QWidget, align=None) -> None:
+        row = QHBoxLayout()
+        if align == "right":
+            row.addStretch(1)
+            row.addWidget(widget, 4)
+        elif align == "center":
+            row.addWidget(widget, 1)
+        else:
+            row.addWidget(widget, 4)
+            row.addStretch(1)
+        self.items.insertLayout(self.items.count() - 1, row)
+        QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(
+            self.scroll.verticalScrollBar().maximum()))
+
+    def add_notice(self, text: str, kind: str = "info") -> None:
+        lab = _label(text, f"notice_{kind}", selectable=True)
+        lab.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self._add(lab, "center")
+
+    def send(self) -> None:
+        text = self.input.toPlainText().strip()
+        if not text:
+            return
+        self.input.clear()
+        tag = self.tag.currentData()
+        self._add(Bubble("tom", text, tag), "right")
+        self.controller.submit(text, tag)
+
+    # -- showing what the core says ----------------------------------------
+
+    def show_status(self, state: str, stopped: bool) -> None:
+        text = STATE_TEXT.get(state, state)
+        if stopped and state != "offline":
+            text += "  ·  stood down, tools paused"
+        colour = STATE_COLOURS.get(state, STATE_COLOURS["idle"])
+        if stopped:
+            colour = STATE_COLOURS["offline"]
+        self.status_label.setText(text)
+        self.dot.setStyleSheet(f"color: {colour};")
+
+    def show_answer(self, msg: dict) -> None:
+        brain, model = msg.get("brain") or "?", msg.get("model") or "?"
+        # Law 2: the badge is the receipt's brain and the model id read from the reply.
+        self.badge.setText(f"{brain} · {model}")
+        meta = f"{brain} · {model} · {float(msg.get('seconds') or 0):.1f} s"
+        if msg.get("cost_eur"):
+            meta += f" · EUR {float(msg['cost_eur']):.4f}"
+        self._add(Bubble("jarvis", str(msg.get("text") or "").strip(), meta))
+        for note in msg.get("notes") or []:
+            self.add_notice(str(note), "warn")
+
+    def show_refusal(self, msg: dict) -> None:
+        self.badge.setText("no brain answered")
+        for note in msg.get("notes") or []:
+            self.add_notice(str(note), "warn")
+        self._add(Bubble("refusal", str(msg.get("text") or "Refused.")))
+
+    def add_card(self, msg: dict) -> None:
+        card = ApprovalCard(msg)
+        card.approved.connect(self.controller.approve)
+        card.denied.connect(self.controller.deny)
+        self.cards[card.approval_id] = card
+        self._add(card)
+        self.activateWindow()
+
+    def show_tool_result(self, msg: dict) -> None:
+        card = self.cards.pop(str(msg.get("id")), None)
+        decision = msg.get("decision")
+        if card is not None:
+            if msg.get("confirmed"):
+                card.close_card("Done, with a receipt.")
+            elif decision == "denied":
+                card.close_card("Denied. Nothing was done.")
+            else:
+                card.close_card("Not done.")
+        text = str(msg.get("message") or "")
+        if msg.get("confirmed"):
+            text = "✓ " + text
+        self._add(Bubble("jarvis" if msg.get("confirmed") else "refusal", text, str(msg.get("tool") or "")))
+
+    def clear_cards(self) -> None:
+        for card in self.cards.values():
+            if card.open:
+                card.close_card("Cancelled by stand down. Nothing was done.")
+        self.cards.clear()
+
+    def show_meter(self, msg: dict) -> None:
+        limit = float(msg.get("limit") or 0)
+        spent = msg.get("spent")
+        if spent is None:
+            self.meter_label.setText("spend meter unreadable")
+            self.meter_label.setToolTip(str(msg.get("error") or ""))
+            self.meter_bar.setValue(1000)
+            over = True
+        else:
+            spent = float(spent)
+            self.meter_label.setText(f"EUR {spent:.2f} of {limit:.2f} this month")
+            self.meter_label.setToolTip(f"EUR {spent:.4f} spent on cloud brains this month.")
+            self.meter_bar.setValue(int(1000 * min(1.0, spent / limit)) if limit > 0 else 1000)
+            over = limit <= 0 or spent >= limit
+        self.meter_bar.setProperty("over", over)
+        self.meter_bar.style().unpolish(self.meter_bar)
+        self.meter_bar.style().polish(self.meter_bar)
+
+    def _tag_changed(self) -> None:
+        tag = self.tag.currentData()
+        self.tag.setToolTip(TAG_HELP.get(tag, ""))
+        self.tag.setStyleSheet(f"QComboBox {{ color: {TAG_COLOURS.get(tag, '#e4e7ee')}; }}")
+
+    # -- window behaviour --------------------------------------------------
+
+    def show_and_raise(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self.input.setFocus()
+
+    def closeEvent(self, event):  # noqa: N802 - Qt name
+        """Closing the window keeps Jarvis in the tray. Quit is in the tray menu."""
+        if getattr(self, "keep_in_tray", True):
+            event.ignore()
+            self.hide()
+            if not self._told_about_tray and hasattr(self, "tray"):
+                self._told_about_tray = True
+                self.tray.showMessage("Jarvis", "Still running in the tray. Quit is in its menu.",
+                                      make_icon(), 4000)
+        else:
+            event.accept()
