@@ -327,8 +327,10 @@ def test_personas_say_the_receipt_is_the_truth():
         path = BRAINS_REPO / "core" / name
         if path.exists():
             text = path.read_text(encoding="utf-8").lower()
-            assert "never claim anything about how jarvis works" in text, name
-            assert "the receipt is the truth" in text, name
+            assert "describe how jarvis works" in text, name
+            assert "only from what the system has told you" in text, name
+            assert "unless the system gave a receipt" in text, name
+            assert "never invent events" in text, name
 
 
 def test_clock_defaults_to_system_clock():
