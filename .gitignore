@@ -18,6 +18,9 @@ data/
 # Private persona
 core/persona.md
 
+# Egg info
+*.egg-info/
+
 # IDE
 .idea/
 .vscode/
