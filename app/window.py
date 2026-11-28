@@ -365,6 +365,9 @@ class MainWindow(QMainWindow):
         self._add(Bubble("jarvis", str(msg.get("text") or "").strip(), meta))
         for note in msg.get("notes") or []:
             self.add_notice(str(note), "warn")
+        if msg.get("warning"):
+            # Law 1: the reply claims an action no tool carried out. Last, in red, so it's seen.
+            self.add_notice("⚠ " + str(msg["warning"]), "stop")
 
     def show_refusal(self, msg: dict) -> None:
         self.badge.setText("no brain answered")

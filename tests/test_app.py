@@ -384,3 +384,18 @@ def test_status_line_shows_warming(ui):
     link.message.emit({"type": "warmed", "ok": True,
                        "loaded": [{"brain": "local", "model": "qwen3.5:9b", "seconds": 41.2}]})
     assert "qwen3.5:9b" in win.last_item.text()
+
+
+def test_false_claim_shows_a_warning_line_under_the_reply(ui):
+    link, _, win, _ = ui
+    msg = answer(brain="local", model="gemma4:12b")
+    msg.update(text="I've set a timer for thirty minutes.", warning="No action was taken: no tool ran.")
+    link.message.emit(msg)
+    assert win.last_item.objectName() == "notice_stop"
+    assert win.last_item.text() == "⚠ No action was taken: no tool ran."
+
+
+def test_plain_answer_adds_no_warning_line(ui):
+    link, _, win, _ = ui
+    link.message.emit(answer())
+    assert not win.last_item.objectName().startswith("notice")

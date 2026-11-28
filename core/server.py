@@ -171,11 +171,14 @@ class Core:
                        "notes": list(answer.notes)})
         else:
             rc = answer.receipt
-            self._remember(tag, answer.question or text, rc.text)
+            # A false claim is remembered with its warning, so the next turn knows nothing happened.
+            said_text = f"{rc.text}\n[{answer.warning}]" if answer.warning else rc.text
+            self._remember(tag, answer.question or text, said_text)
             # brain and model come from the receipt, and the model id is the one in the reply (law 2).
             self.emit({"type": "answer", "id": ask_id, "text": rc.text, "brain": rc.brain,
                        "model": rc.model, "tokens_in": rc.tokens_in, "tokens_out": rc.tokens_out,
-                       "cost_eur": rc.cost_eur, "seconds": rc.seconds, "notes": list(answer.notes)})
+                       "cost_eur": rc.cost_eur, "seconds": rc.seconds, "notes": list(answer.notes),
+                       "warning": answer.warning})
         self.emit(self.meter_message())
         self.send_status()
 

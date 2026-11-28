@@ -69,6 +69,8 @@ def main(argv=None) -> int:
         print(answer.refusal)
         return 1
     print(answer.receipt.text.strip())
+    if answer.warning:
+        print(f"[WARNING] {answer.warning}")
     print()
     print(format_receipt(answer.receipt, meter))
     return 0

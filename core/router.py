@@ -11,6 +11,9 @@ The model never sees or influences any of this.
 
 Every call (and every refusal) is one line in the audit log, without message content (law 12).
 A call in flight runs under the kill switch, so "stand down" cancels it at once (law 6).
+
+After the reply, the action-claim check (law 1, core/claims.py): a reply that says it did
+something when no tool ran this turn gets a warning line, and a "claim" line in the audit log.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from dataclasses import dataclass, field
 
 from core.audit import AuditError
 from core.brains import TAGS, Brain, BrainError, LiveStatus, Receipt, Shelf, load_persona, send
+from core.claims import check_reply
 from core.killswitch import StoodDown
 from core.meter import Meter, MeterError
 
@@ -43,6 +47,7 @@ class Answer:
     refusal: str | None = None
     notes: list[str] = field(default_factory=list)
     question: str | None = None  # what the brain was actually sent, routing words removed
+    warning: str | None = None  # set when the reply claims an action no tool carried out (law 1)
 
 
 def strip_choice(text: str) -> str:
@@ -157,7 +162,21 @@ class Router:
         except AuditError:
             pass  # talk only; tool calls are the ones that fail closed
 
-    def ask(self, text: str, tag: str, explicit: str | None = None, history: list[dict] | None = None) -> Answer:
+    def _log_false_claim(self, tag: str, receipt: Receipt, claims: list[str], tools_ran: int) -> None:
+        if self.audit is None:
+            return
+        try:
+            # Pattern ids only, never the reply's words (law 12).
+            self.audit.write("claim", brain=receipt.brain, model=receipt.model, tag=tag,
+                             result="false_claim", claims=claims, tools_ran=tools_ran,
+                             receipt=receipt.reply_id or f"reply from {receipt.model}")
+        except AuditError:
+            pass
+
+    def ask(self, text: str, tag: str, explicit: str | None = None, history: list[dict] | None = None,
+            tools_ran: int = 0) -> Answer:
+        """tools_ran: tool calls that ran and returned a receipt in this turn. Brains can't call
+        tools yet, so it is 0 for now; the tool loop must pass the real count when it lands."""
         r = self.route(tag, text, explicit)
         if r.brain is None:
             self._log(tag, None, "refused")
@@ -187,4 +206,7 @@ class Router:
         if receipt.cost_eur > 0:
             self.meter.add(receipt.cost_eur, r.brain.name)
         self._log(tag, r.brain, "ok", receipt)
-        return Answer(receipt, None, r.notes + receipt.notes, question)
+        claim = check_reply(receipt.text, tools_ran)
+        if claim.false_claim:
+            self._log_false_claim(tag, receipt, claim.claims, tools_ran)
+        return Answer(receipt, None, r.notes + receipt.notes, question, warning=claim.warning)

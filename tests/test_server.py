@@ -367,3 +367,28 @@ def test_release_runs_on_the_way_out(parts):
     core.release_job = lambda: released.append(True) or ["qwen3.5:9b"]
     asyncio.run(core.release())
     assert released == [True]
+
+
+# ---------------------------------------------------------------- action-claim warning (law 1)
+
+
+def test_false_claim_warning_reaches_the_app_and_the_history(parts):
+    core, sent, _ = parts
+    claim = "I've set a timer for thirty minutes."
+    core.router.ask = lambda text, tag, explicit=None, history=None: Answer(
+        Receipt(text=claim, brain="local", model="gemma4:12b", tokens_in=3, tokens_out=8,
+                cost_usd=0, cost_eur=0, seconds=0.1),
+        None, [], text, warning="No action was taken: no tool ran.")
+    asyncio.run(core.handle({"type": "ask", "id": 7, "text": "Remind me in half an hour", "tag": "personal"}))
+    (ans,) = of(sent, "answer")
+    assert ans["text"] == claim and ans["warning"] == "No action was taken: no tool ran."
+    # The brain's next turn sees that nothing happened, so it can't build on its own false claim.
+    remembered = core.history_for("personal")[-1]["content"]
+    assert remembered.startswith(claim) and "No action was taken: no tool ran." in remembered
+
+
+def test_plain_answer_has_no_warning(parts):
+    core, sent, _ = parts
+    asyncio.run(core.handle({"type": "ask", "id": 1, "text": "hello", "tag": "personal"}))
+    (ans,) = of(sent, "answer")
+    assert ans["warning"] is None
