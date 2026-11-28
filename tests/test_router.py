@@ -7,7 +7,7 @@ import httpx
 import pytest
 import yaml
 
-from core.brains import Brain, BrainError, LiveStatus, Receipt, load_shelf, send, verify
+from core.brains import Brain, BrainError, LiveStatus, Receipt, clock_line, load_shelf, send, verify
 from core.config import REPO_DIR, ConfigError, migrate
 from core.meter import Meter, month_key
 from core.router import Router, parse_choice
@@ -244,6 +244,32 @@ def test_ollama_memory_fallback_shows_real_model():
     rc = send(_brain(), [{"role": "user", "content": "hi"}],
               status=LiveStatus(ok=True, fallback_ok=True), http=http)
     assert rc.model == "qwen3.5:4b" and "fell back" in rc.notes[0]
+
+
+def test_every_brain_call_gets_the_local_clock():
+    """A Saturday at noon reaches the brain as a Saturday at noon, after the persona."""
+    seen = {}
+
+    def handler(req):
+        seen.update(json.loads(req.content))
+        return httpx.Response(200, json={
+            "model": "qwen3.5:9b", "message": {"content": "hi"},
+            "prompt_eval_count": 3, "eval_count": 2, "done_reason": "stop"})
+
+    noon = datetime.datetime(2026, 11, 28, 12, 0, tzinfo=datetime.timezone.utc)
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    send(_brain(), [{"role": "user", "content": "hi"}], system="persona",
+         status=LiveStatus(ok=True), http=http, now=noon)
+    system = seen["messages"][0]
+    assert system["role"] == "system"
+    assert system["content"].startswith("persona")
+    assert "Saturday 28 November 2026, 12:00" in system["content"]
+
+
+def test_clock_defaults_to_system_clock():
+    line = clock_line()
+    today = datetime.datetime.now().astimezone()
+    assert f"{today:%A}" in line and str(today.year) in line
 
 
 def test_send_refuses_unverified_brain():

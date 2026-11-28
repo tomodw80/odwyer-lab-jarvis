@@ -13,6 +13,7 @@ Laws enforced here (in code, not by the model):
 from __future__ import annotations
 
 import time
+from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
@@ -308,6 +309,23 @@ def load_persona(brain: Brain) -> str:
     return Path(path).read_text(encoding="utf-8")
 
 
+# ---------------------------------------------------------------- clock (every brain call)
+
+
+def clock_line(now: datetime | None = None) -> str:
+    """Local date, time and weekday from the system clock, so Jarvis never says good evening at noon."""
+    now = now or datetime.now().astimezone()
+    zone = now.tzname() or ""
+    return (f"Current local time: {now:%A} {now.day} {now:%B %Y}, {now:%H:%M}"
+            + (f" ({zone})" if zone else "") + ".")
+
+
+def with_clock(system: str | None, now: datetime | None = None) -> str:
+    """The persona first (so it stays a stable prefix), the clock line after it."""
+    line = clock_line(now)
+    return f"{system.rstrip()}\n\n{line}" if system else line
+
+
 # ---------------------------------------------------------------- send (one function, all providers)
 
 
@@ -325,14 +343,19 @@ def send(
     usd_to_eur: float = 0.86,
     http: httpx.Client | None = None,
     secret_getter=None,
+    now: datetime | None = None,
 ) -> Receipt:
     """Send a conversation to one brain and return a receipt.
+
+    Every call gets the current local date, time and weekday added to the system prompt
+    (now= overrides the system clock, for tests).
 
     messages: [{"role": "user" | "assistant", "content": str}, ...]
     status:   result of verify(); a brain that failed verification is never called.
     """
     if status is not None and not status.ok:
         raise BrainError(f"{brain.name} is unavailable: {status.reason}")
+    system = with_clock(system, now)
     started = time.perf_counter()
     if brain.provider == "ollama":
         r = _send_ollama(brain, messages, system, status, http)
