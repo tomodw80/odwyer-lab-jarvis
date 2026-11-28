@@ -287,10 +287,11 @@ def test_every_brain_call_gets_the_local_clock():
     http = httpx.Client(transport=httpx.MockTransport(handler))
     send(_brain(), [{"role": "user", "content": "hi"}], system="persona",
          status=LiveStatus(ok=True), http=http, now=noon)
-    system = seen["messages"][0]
-    assert system["role"] == "system"
-    assert system["content"].startswith("persona")
-    assert "Saturday 28 November 2026, 12:00" in system["content"]
+    system, newest = seen["messages"][0], seen["messages"][-1]
+    assert system == {"role": "system", "content": "persona"}
+    assert newest["role"] == "user" and newest["content"].endswith("\n\nhi")
+    assert "Saturday 28 November 2026, 12:00" in newest["content"]
+    assert newest["content"].startswith("[System note from Jarvis, not from Tom:")
 
 
 def _ollama_ok(seen, model="qwen3.5:9b"):
@@ -309,17 +310,43 @@ def test_every_call_names_the_brain_and_model_the_router_chose():
     seen = []
     http = httpx.Client(transport=httpx.MockTransport(_ollama_ok(seen)))
     send(_brain(), [{"role": "user", "content": "hi"}], system="persona", status=LiveStatus(ok=True), http=http)
-    system = seen[0]["messages"][0]["content"]
-    assert "local" in system and "qwen3.5:9b" in system and "router" in system
-    assert system.index("persona") < system.index("router")
+    newest = seen[0]["messages"][-1]["content"]
+    assert "local" in newest and "qwen3.5:9b" in newest and "router" in newest
+    assert newest.index("router") < newest.index("hi")
 
 
 def test_fallback_call_names_the_fallback_model():
     seen = []
     http = httpx.Client(transport=httpx.MockTransport(_ollama_ok(seen, model="qwen3.5:4b")))
-    send(_brain(), [{"role": "user", "content": "hi"}], status=LiveStatus(ok=True, fallback_ok=True), http=http)
-    assert "qwen3.5:4b" in seen[-1]["messages"][0]["content"]
-    assert "qwen3.5:9b" not in seen[-1]["messages"][0]["content"]
+    send(_brain(), [{"role": "user", "content": "hi"}], system="persona",
+         status=LiveStatus(ok=True, fallback_ok=True), http=http)
+    msgs = seen[-1]["messages"]
+    assert msgs[0] == {"role": "system", "content": "persona"}
+    assert "qwen3.5:4b" in msgs[-1]["content"] and "qwen3.5:9b" not in msgs[-1]["content"]
+
+
+def test_persona_and_history_stay_byte_identical_across_calls():
+    """Only Tom's newest message carries the clock and brain line, so a brain switch or a new
+    minute never changes the persona or the history, and a local model's cache can reuse them."""
+    seen = []
+    http = httpx.Client(transport=httpx.MockTransport(_ollama_ok(seen)))
+    history = [{"role": "user", "content": "one"}, {"role": "assistant", "content": "reply"}]
+    convo = history + [{"role": "user", "content": "two"}]
+    before = json.dumps(convo)
+    t1 = datetime.datetime(2026, 11, 28, 12, 0, tzinfo=datetime.timezone.utc)
+    send(_brain(), convo, system="persona", status=LiveStatus(ok=True), http=http, now=t1)
+    send(_brain(name="other"), convo, system="persona", status=LiveStatus(ok=True), http=http,
+         now=t1 + datetime.timedelta(minutes=7))
+    a, b = seen[0]["messages"], seen[1]["messages"]
+    assert a[:-1] == b[:-1] == [{"role": "system", "content": "persona"}] + history
+    assert a[-1] != b[-1] and a[-1]["content"].endswith("two") and b[-1]["content"].endswith("two")
+    assert json.dumps(convo) == before  # the caller's history is never edited
+
+
+def test_note_goes_in_the_system_prompt_when_the_last_turn_is_not_toms():
+    from core.brains import frame
+    system, msgs = frame("persona", [{"role": "assistant", "content": "x"}], brain=_brain())
+    assert system.startswith("persona\n\n[System note") and msgs == [{"role": "assistant", "content": "x"}]
 
 
 def test_personas_say_the_receipt_is_the_truth():

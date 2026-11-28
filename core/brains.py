@@ -348,14 +348,28 @@ def brain_line(brain: Brain, model: str) -> str:
             f"can't switch or swap brains.")
 
 
-def with_clock(system: str | None, now: datetime | None = None, brain: Brain | None = None,
-               model: str | None = None) -> str:
-    """The persona first (so it stays a stable prefix), then the clock and which brain is answering."""
+def context_note(now: datetime | None = None, brain: Brain | None = None, model: str | None = None) -> str:
+    """The clock and which brain is answering, labelled so the brain knows Tom didn't type it."""
     lines = [clock_line(now)]
     if brain is not None:
         lines.append(brain_line(brain, model or brain.model))
-    tail = "\n".join(lines)
-    return f"{system.rstrip()}\n\n{tail}" if system else tail
+    return "[System note from Jarvis, not from Tom: " + " ".join(lines) + "]"
+
+
+def frame(system: str | None, messages: list[dict], now: datetime | None = None,
+          brain: Brain | None = None, model: str | None = None) -> tuple[str | None, list[dict]]:
+    """Return (system prompt, messages) for one brain call.
+
+    The persona and the history go out unchanged, so a local model's cache can reuse them. The
+    parts that change per call (the clock, the brain line) go at the start of Tom's newest message
+    only. Older messages never carry a note, so no stale time sits in the history, and the
+    caller's list and dicts are left alone. If the conversation doesn't end on Tom's message,
+    the note goes at the end of the system prompt instead."""
+    note = context_note(now, brain, model)
+    last = messages[-1] if messages else None
+    if last and last.get("role") == "user" and isinstance(last.get("content"), str):
+        return system, list(messages[:-1]) + [{**last, "content": f"{note}\n\n{last['content']}"}]
+    return (f"{system.rstrip()}\n\n{note}" if system else note), list(messages)
 
 
 # ---------------------------------------------------------------- send (one function, all providers)
@@ -379,24 +393,24 @@ def send(
 ) -> Receipt:
     """Send a conversation to one brain and return a receipt.
 
-    Every call gets the current local date, time and weekday added to the system prompt
-    (now= overrides the system clock, for tests), and a line naming the brain and model id
-    the router chose.
+    Every call gets the current local date, time and weekday (now= overrides the system clock,
+    for tests) and a line naming the brain and model id the router chose, as a note at the start
+    of Tom's newest message (see frame()).
 
     messages: [{"role": "user" | "assistant", "content": str}, ...]
     status:   result of verify(); a brain that failed verification is never called.
     """
     if status is not None and not status.ok:
         raise BrainError(f"{brain.name} is unavailable: {status.reason}")
-    persona = system
+    persona, history = system, messages
 
-    def system_for(model: str) -> str:
-        return with_clock(persona, now, brain, model)
+    def framed(model: str) -> tuple[str | None, list[dict]]:
+        return frame(persona, history, now, brain, model)
 
-    system = system_for(brain.model)
+    system, messages = framed(brain.model)
     started = time.perf_counter()
     if brain.provider == "ollama":
-        r = _send_ollama(brain, messages, system, status, http, system_for)
+        r = _send_ollama(brain, messages, system, status, http, framed)
     elif brain.provider == "anthropic":
         r = _send_anthropic(brain, messages, system, status, secret_getter)
     else:
@@ -479,7 +493,7 @@ def _ollama_error(resp: httpx.Response) -> str:
         return resp.text
 
 
-def _send_ollama(brain, messages, system, status, http, system_for=None) -> Receipt:
+def _send_ollama(brain, messages, system, status, http, framed=None) -> Receipt:
     http = http or httpx.Client(timeout=REQUEST_TIMEOUT_S)
     msgs = ([{"role": "system", "content": system}] if system else []) + list(messages)
     notes = []
@@ -491,8 +505,9 @@ def _send_ollama(brain, messages, system, status, http, system_for=None) -> Rece
             notes.append(
                 f"{brain.model} didn't fit in memory; fell back to {brain.fallback_model} (configured)."
             )
-            if system_for is not None:  # the brain is told the model really answering
-                msgs = [{"role": "system", "content": system_for(brain.fallback_model)}] + list(messages)
+            if framed is not None:  # the brain is told the model really answering
+                fb_system, fb_messages = framed(brain.fallback_model)
+                msgs = ([{"role": "system", "content": fb_system}] if fb_system else []) + fb_messages
             resp = _ollama_chat(http, brain, brain.fallback_model, msgs)
             if resp.status_code != 200:
                 raise BrainError(f"Ollama error: {_ollama_error(resp)[:200]}")

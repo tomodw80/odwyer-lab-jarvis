@@ -97,9 +97,16 @@ the cache restarts at token ~285 of ~800, and each new question re-reads ~513 to
 `num_batch: 128` (set on the local brain) it restarts at ~669 and re-reads ~130 tokens (~3.5 s).
 The first question after a load gets slower, ~13-16 s to read the prompt instead of ~11 s. 64
 won't load (gemma4's image encoder needs more), and 128 caps each image at 128 tokens, so revisit
-it when Jarvis starts sending images. The persona ends at token ~695, ahead of the clock, the
-brain line and the question. With `num_batch: 128`, its length only changes the first question:
-about 1.6-2 s per 100 tokens.
+it when Jarvis starts sending images. With `num_batch: 128`, the persona's length only changes
+the first question: about 1.6-2 s per 100 tokens.
+
+**The clock and the brain line ride on Tom's newest message.** The system prompt is the persona
+alone. The clock and "you are answering as ..." go in a labelled note at the start of the newest
+message only, so a new minute or a brain switch never changes the persona or the history before
+it. Measured on gemma4 over a 9-question conversation: with the note at the end of the system prompt, each
+new question re-read more and more (198 tokens, then up to 696, 5.5 s up to 15 s), because the
+whole history sat behind the clock. With the note on the newest message it stays at ~170-205
+tokens (~5 s).
 
 **The local brain is `gemma4:12b`, with `qwen3.5:4b` as the fallback** (decided 2026-11-28, after
 `bench_tools.py` and `bench_invention.py`). It is slower than qwen3.5:9b, as the table shows, but it
