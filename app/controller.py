@@ -169,5 +169,8 @@ class Controller(QObject):
             else:
                 self.notice.emit(f"Couldn't warm up the local brain ({msg.get('error')}). "
                                  "The first local answer will be slow.", "warn")
+        elif kind == "notice":
+            level = str(msg.get("kind") or "info")
+            self.notice.emit(str(msg.get("text") or ""), level if level in ("info", "ok", "warn", "stop") else "info")
         elif kind == "error":
             self.notice.emit(str(msg.get("text") or "The core reported an error."), "warn")

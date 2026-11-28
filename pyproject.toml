@@ -15,6 +15,7 @@ dependencies = [
     "PyYAML==6.0.2",
     "mcp==1.9.3",
     "websockets==15.0.1",
+    "fastembed==0.9.1",  # in-process CPU embeddings for the notes vault (core/memory.py)
 ]
 
 [project.optional-dependencies]

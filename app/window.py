@@ -363,6 +363,14 @@ class MainWindow(QMainWindow):
         if msg.get("cost_eur"):
             meta += f" · EUR {float(msg['cost_eur']):.4f}"
         self._add(Bubble("jarvis", str(msg.get("text") or "").strip(), meta))
+        sources = msg.get("sources") or []
+        if sources:
+            # The notes this answer was given, so Tom can check where it came from.
+            parts = []
+            for src in sources:
+                heads = [str(h) for h in src.get("headings") or []]
+                parts.append(str(src.get("note")) + (f" ({'; '.join(heads)})" if heads else ""))
+            self.add_notice("From memory: " + ", ".join(parts), "info")
         for note in msg.get("notes") or []:
             self.add_notice(str(note), "warn")
         if msg.get("warning"):
@@ -397,6 +405,10 @@ class MainWindow(QMainWindow):
         if msg.get("confirmed"):
             text = "✓ " + text
         self._add(Bubble("jarvis" if msg.get("confirmed") else "refusal", text, str(msg.get("tool") or "")))
+        if msg.get("loud"):
+            # A failure Tom must not miss (a note that wasn't saved): red line, window to the front.
+            self.add_notice("⚠ " + text, "stop")
+            self.show_and_raise()
 
     def clear_cards(self) -> None:
         for card in self.cards.values():

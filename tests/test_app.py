@@ -401,3 +401,36 @@ def test_plain_answer_adds_no_warning_line(ui):
     link, _, win, _ = ui
     link.message.emit(answer())
     assert not win.last_item.objectName().startswith("notice")
+
+
+def _notices(win):
+    return [w.text() for w in win.findChildren(type(win.badge)) if w.objectName().startswith("notice_")]
+
+
+def test_an_answer_from_memory_lists_its_notes(ui):
+    link, _, win, _ = ui
+    msg = answer(brain="local", model="gemma4:12b")
+    msg["sources"] = [{"note": "kit.md", "headings": ["Networking"], "tag": "personal"},
+                      {"note": "captures/2026-11-28-143012.md", "headings": [], "tag": "personal"}]
+    link.message.emit(msg)
+    assert "From memory: kit.md (Networking), captures/2026-11-28-143012.md" in _notices(win)
+
+
+def test_an_answer_without_memory_lists_nothing(ui):
+    link, _, win, _ = ui
+    link.message.emit(answer())
+    assert not any(t.startswith("From memory") for t in _notices(win))
+
+
+def test_a_failed_remember_is_shown_loudly(ui):
+    link, _, win, _ = ui
+    link.message.emit({"type": "tool_result", "id": None, "tool": "memory.remember", "decision": "ran",
+                       "message": "I did NOT remember that. Saving failed (disk full).", "receipt": None,
+                       "confirmed": False, "loud": True})
+    assert any(t.startswith("⚠ I did NOT remember that") for t in _notices(win))
+
+
+def test_core_notices_reach_the_window(ui):
+    link, _, win, _ = ui
+    link.message.emit({"type": "notice", "kind": "info", "text": "Memory ready: 4 note(s), 51 chunk(s)."})
+    assert "Memory ready: 4 note(s), 51 chunk(s)." in _notices(win)

@@ -12,6 +12,11 @@ The model never sees or influences any of this.
 Every call (and every refusal) is one line in the audit log, without message content (law 12).
 A call in flight runs under the kill switch, so "stand down" cancels it at once (law 6).
 
+Memory (core/memory.py): before the brain is asked, Tom's notes are searched, but only notes
+whose tag that brain may see under the rules above (law 8). Talk-only brains get none (law 7).
+If notes are used, the request's tag is raised to the most private of them, so the audit line and
+the conversation history carry the right tag, and the answer lists the notes it was given.
+
 After the reply, the action-claim check (law 1, core/claims.py): a reply that says it did
 something when no tool ran this turn gets a warning line, and a "claim" line in the audit log.
 """
@@ -26,6 +31,7 @@ from core.audit import AuditError
 from core.brains import TAGS, Brain, BrainError, LiveStatus, Receipt, Shelf, load_persona, send
 from core.claims import check_reply
 from core.killswitch import StoodDown
+from core.memory import raise_tag
 from core.meter import Meter, MeterError
 
 _CHOICE = re.compile(r"\buse (?:the )?([a-z][\w ]*?) brain\b", re.IGNORECASE)
@@ -48,6 +54,8 @@ class Answer:
     notes: list[str] = field(default_factory=list)
     question: str | None = None  # what the brain was actually sent, routing words removed
     warning: str | None = None  # set when the reply claims an action no tool carried out (law 1)
+    tag: str | None = None  # the request's tag, raised to the most private note it used
+    sources: list[dict] = field(default_factory=list)  # the notes the brain was given
 
 
 def strip_choice(text: str) -> str:
@@ -74,8 +82,9 @@ def parse_choice(text: str) -> str | None:
 
 class Router:
     def __init__(self, shelf: Shelf, statuses: dict[str, LiveStatus], meter: Meter, sender=send,
-                 audit=None, switch=None):
+                 audit=None, switch=None, recall=None):
         self.shelf = shelf
+        self.recall = recall  # (question, tag, allowed tags) -> (Recall | None, notes); see core.memory
         self.statuses = statuses
         self.meter = meter
         self.sender = sender
@@ -182,7 +191,19 @@ class Router:
             self._log(tag, None, "refused")
             return Answer(None, r.refusal, r.notes)
         question = strip_choice(text)
-        messages = list(history or []) + [{"role": "user", "content": question}]
+        content, notes, sources = question, list(r.notes), []
+        if self.recall is not None and not r.brain.talk_only:
+            # The brain may only be given notes whose tag it could be sent directly (law 8).
+            allowed = frozenset(t for t in TAGS if self._privacy_refusal(r.brain, t) is None)
+            found, memory_notes = self.recall(question, tag, allowed)
+            notes += memory_notes
+            if found is not None and found.hits:
+                if any(h.tag not in allowed for h in found.hits):  # never: belt and braces
+                    return Answer(None, "Refused: memory offered a note this brain may not see (law 8).", notes)
+                tag = raise_tag(tag, found.tag)
+                content = f"{found.block()}\n\nTom's message:\n{question}"
+                sources = found.sources()
+        messages = list(history or []) + [{"role": "user", "content": content}]
         kwargs = dict(
             system=load_persona(r.brain),
             status=self.statuses.get(r.brain.name),
@@ -199,14 +220,15 @@ class Router:
         except StoodDown:
             self._log(tag, r.brain, "cancelled", seconds=time.perf_counter() - started)
             return Answer(None, f"Stopped: you told me to stand down, so I dropped the {r.brain.name} brain's answer.",
-                          r.notes)
+                          notes, tag=tag)
         except BrainError as exc:
             self._log(tag, r.brain, "error", seconds=time.perf_counter() - started)
-            return Answer(None, f"{r.brain.name} couldn't answer: {exc}", r.notes)
+            return Answer(None, f"{r.brain.name} couldn't answer: {exc}", notes, tag=tag)
         if receipt.cost_eur > 0:
             self.meter.add(receipt.cost_eur, r.brain.name)
         self._log(tag, r.brain, "ok", receipt)
         claim = check_reply(receipt.text, tools_ran)
         if claim.false_claim:
             self._log_false_claim(tag, receipt, claim.claims, tools_ran)
-        return Answer(receipt, None, r.notes + receipt.notes, question, warning=claim.warning)
+        return Answer(receipt, None, notes + receipt.notes, question, warning=claim.warning, tag=tag,
+                      sources=sources)

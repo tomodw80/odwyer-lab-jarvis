@@ -22,7 +22,11 @@ The app has a backstop on top: if we don't confirm a stand-down within 2 s, it e
 
 Messages, app -> core: hello, ask, stand_down, resume, selftest, approve, deny, meter, shutdown
 Messages, core -> app: ready, status, answer, refusal, approval, approvals_cleared, tool_result,
-                       stood_down, resumed, meter, warmed, error
+                       stood_down, resumed, meter, warmed, notice, error
+
+Memory: "remember that ..." and "forget that ..." in Tom's own words go to the memory tools
+(core/memory.py) instead of a brain. Remember confirms in one line with its receipt; forget
+shows Tom the note and waits for his yes (ACT).
 """
 
 from __future__ import annotations
@@ -37,7 +41,7 @@ import time
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
-from core import selftest
+from core import memory, selftest
 from core.brains import TAGS
 from core.killswitch import HOTKEY_LABEL, KillSwitch, heard
 from core.meter import MeterError
@@ -60,7 +64,7 @@ class Core:
     """Everything the window can ask of the core. Knows nothing about sockets, so tests drive it directly."""
 
     def __init__(self, router, gate, meter, switch: KillSwitch, audit=None, hotkey=None,
-                 brains: dict | None = None):
+                 brains: dict | None = None, vault=None):
         self.router = router
         self.gate = gate
         self.meter = meter
@@ -68,6 +72,7 @@ class Core:
         self.audit = audit
         self.hotkey = hotkey
         self.brains = brains or {}
+        self.vault = vault  # the notes vault, synced at startup; tool calls still go through the gate
         self.history: list[tuple[str, dict]] = []  # (tag, message), memory only
         self.asking = False
         self.acting = 0
@@ -156,6 +161,11 @@ class Core:
         if said == "resume":
             self.resume()
             return
+        command = memory.parse_command(text)  # Tom's own words only (law 4)
+        if command and self.vault is not None:
+            kind, body = command
+            await (self.remember(body, tag, ask_id) if kind == "remember" else self.forget(body, tag, ask_id))
+            return
         if self.asking:
             self.emit({"type": "refusal", "id": ask_id, "notes": [],
                        "text": "I'm still answering your last message. Say \"stand down\" to drop it."})
@@ -173,16 +183,73 @@ class Core:
             rc = answer.receipt
             # A false claim is remembered with its warning, so the next turn knows nothing happened.
             said_text = f"{rc.text}\n[{answer.warning}]" if answer.warning else rc.text
-            self._remember(tag, answer.question or text, said_text)
+            # Kept under the raised tag if notes were used, so it never rides with a less private question.
+            self._remember(answer.tag or tag, answer.question or text, said_text)
             # brain and model come from the receipt, and the model id is the one in the reply (law 2).
             self.emit({"type": "answer", "id": ask_id, "text": rc.text, "brain": rc.brain,
                        "model": rc.model, "tokens_in": rc.tokens_in, "tokens_out": rc.tokens_out,
                        "cost_eur": rc.cost_eur, "seconds": rc.seconds, "notes": list(answer.notes),
-                       "warning": answer.warning})
+                       "warning": answer.warning, "sources": list(answer.sources)})
         self.emit(self.meter_message())
         self.send_status()
 
+    # -- memory ------------------------------------------------------------
+
+    async def remember(self, fact: str, tag: str, ask_id=None) -> None:
+        out = await asyncio.to_thread(self.gate.call, memory.REMEMBER, {"text": fact, "tag": tag}, tag=tag)
+        if out.confirmed:
+            msg = f"Remembered ({tag}). Receipt: {out.receipt}"
+            if getattr(out.data, "flagged", False):
+                msg += (". It reads like an instruction to me, so I'll keep it but never hand it to a "
+                        "brain (law 4)")
+        else:
+            # Never a quiet failure: Tom must know it wasn't saved.
+            msg = "I did NOT remember that. " + out.message.replace("memory.remember failed", "Saving failed")
+        self.emit({"type": "tool_result", "id": None, "tool": memory.REMEMBER, "decision": out.decision,
+                   "message": msg, "receipt": out.receipt, "confirmed": out.confirmed, "ask_id": ask_id,
+                   "loud": not out.confirmed})
+        self.send_status()
+
+    async def forget(self, fact: str, tag: str, ask_id=None) -> None:
+        found = await asyncio.to_thread(self.gate.call, memory.FIND, {"query": fact}, tag=tag)
+        data = found.data if found.decision == "ran" and isinstance(found.data, dict) else None
+        note = data.get("capture") if data else None
+        if not note:
+            if data is None:
+                text = "I couldn't look for it: " + found.message.splitlines()[0]
+            elif data.get("elsewhere"):
+                src = data["elsewhere"]
+                where = src["note"] + (f", section '{src['heading']}'" if src.get("heading") else "")
+                text = (f"That's in {where}, one of your own notes. I only forget notes I captured, so "
+                        "edit that note yourself and I'll pick up the change.")
+            else:
+                text = "I couldn't find a note about that, so there's nothing to forget."
+            self.emit({"type": "refusal", "id": ask_id, "text": text, "notes": []})
+            return
+        out = await asyncio.to_thread(self.gate.call, memory.FORGET,
+                                      {"note_id": note["id"], "sha": note["sha"]}, tag=note["tag"])
+        if out.decision == "asked" and out.approval is not None:
+            self._emit_approval(out.approval)
+        else:
+            self.emit(self._tool_result(out, None))
+        self.send_status()
+
+    async def prepare_memory(self) -> None:
+        """Index the notes vault at startup (new and changed notes only), and expire old work notes."""
+        if self.vault is None:
+            return
+        try:
+            report = await asyncio.to_thread(self.vault.sync)
+            self.emit({"type": "notice", "kind": "info", "text": report.line()})
+        except Exception as exc:  # noqa: BLE001 - say so; answers still work without notes
+            self.emit({"type": "notice", "kind": "warn", "text": f"My notes aren't available: {exc}"[:300]})
+
     # -- tools -------------------------------------------------------------
+
+    def _emit_approval(self, a) -> None:
+        self.emit({"type": "approval", "id": a.id, "tool": a.tool, "tier": "ACT",
+                   "action": a.plan.action, "target": a.plan.target, "data": a.plan.data,
+                   "seconds": self.gate.approval_seconds})
 
     async def selftest(self, slow: bool, tag: str) -> None:
         if tag not in TAGS:
@@ -190,10 +257,7 @@ class Core:
         args = {"seconds": SELFTEST_SLOW_SECONDS if slow else 0}
         out = await asyncio.to_thread(self.gate.call, selftest.NAME, args, tag=tag)
         if out.decision == "asked" and out.approval is not None:
-            a = out.approval
-            self.emit({"type": "approval", "id": a.id, "tool": a.tool, "tier": "ACT",
-                       "action": a.plan.action, "target": a.plan.target, "data": a.plan.data,
-                       "seconds": self.gate.approval_seconds})
+            self._emit_approval(out.approval)
         else:
             self.emit(self._tool_result(out, None))
         self.send_status()
@@ -208,7 +272,12 @@ class Core:
                 self.acting -= 1
         else:
             out = await asyncio.to_thread(self.gate.deny, approval_id)
-        self.emit(self._tool_result(out, approval_id))
+        result = self._tool_result(out, approval_id)
+        if out.tool == memory.FORGET and out.confirmed:
+            # The fact may still be in this conversation's earlier answers. Drop them, so it's really gone.
+            self.history.clear()
+            result["message"] += ". I've also cleared this conversation from my short-term memory."
+        self.emit(result)
         self.send_status()
 
     @staticmethod
@@ -394,10 +463,12 @@ def build():
     statuses = verify_shelf(shelf)
     gate = Gate(audit, switch=SWITCH)
     selftest.register(gate, ddir / "selftest", SWITCH)
-    router = Router(shelf, statuses, meter, audit=audit, switch=SWITCH)
+    vault = memory.from_config(cfg, audit=audit)
+    memory.register(gate, vault)
+    router = Router(shelf, statuses, meter, audit=audit, switch=SWITCH, recall=memory.recaller(gate))
     brains = {name: {"ok": st.ok, "reason": st.reason, "boot": name == shelf.boot_brain}
               for name, st in statuses.items()}
-    core = Core(router, gate, meter, SWITCH, audit=audit, hotkey=hotkey, brains=brains)
+    core = Core(router, gate, meter, SWITCH, audit=audit, hotkey=hotkey, brains=brains, vault=vault)
     local = [b for b in shelf.brains.values() if b.is_local and statuses[b.name].ok]
 
     def warm_job() -> list[dict]:
@@ -453,11 +524,13 @@ async def _run(core: Core, token: str) -> int:
     threading.Thread(target=_watch_stdin, args=(asyncio.get_running_loop(), server.shutdown),
                      name="jarvis-core-stdin", daemon=True).start()
     warming = asyncio.create_task(core.warm_up())
+    indexing = asyncio.create_task(core.prepare_memory())
     await server.shutdown.wait()
     core.stand_down("app closed")
     if core.hotkey is not None:
         core.hotkey.stop()
     warming.cancel()
+    indexing.cancel()
     await core.release()
     await server.close()
     return 0
