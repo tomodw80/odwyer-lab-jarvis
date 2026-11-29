@@ -5,7 +5,9 @@ For each model: four /api/chat calls with the persona as the system prompt
 timed from Ollama's own reply fields,
 plus where the model ran (CPU/GPU split from /api/ps). Each model is unloaded afterwards.
 
-    .venv\\Scripts\\python.exe scripts\\bench_local.py [--models a b] [--label cpu] [--json out.json]
+    .venv\\Scripts\\python.exe scripts\\bench_local.py [--models a b] [--label cpu] [--json out.json] [--options JSON]
+
+--options are Ollama load options sent on every call, e.g. {"num_batch": 128, "num_ctx": 4096}.
 
 Ollama counts cached tokens in prompt_eval_count, so "reused" is judged from prompt time:
 a call that spent under a third of call 1's prompt seconds reused the cached persona.
@@ -69,7 +71,7 @@ def unload(http: httpx.Client, model: str) -> None:
     http.post(f"{URL}/api/generate", json={"model": model, "keep_alive": 0})
 
 
-def bench(http: httpx.Client, model: str, system: str) -> list[dict]:
+def bench(http: httpx.Client, model: str, system: str, options: dict | None = None) -> list[dict]:
     think = False if can_think(http, model) else None  # Jarvis sends think: false for its local brain
     rows = []
     for i, (q, expect) in enumerate(QUESTIONS, 1):
@@ -77,6 +79,8 @@ def bench(http: httpx.Client, model: str, system: str) -> list[dict]:
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": q}]}
         if think is not None:
             body["think"] = think
+        if options:
+            body["options"] = options
         r = http.post(f"{URL}/api/chat", json=body)
         r.raise_for_status()
         d = r.json()
@@ -109,6 +113,7 @@ def main() -> int:
     ap.add_argument("--models", nargs="*")
     ap.add_argument("--label", default="default")
     ap.add_argument("--json", type=Path)
+    ap.add_argument("--options", type=json.loads, default=None, help="Ollama options as JSON")
     args = ap.parse_args()
 
     results = []
@@ -126,7 +131,7 @@ def main() -> int:
             system = f"{persona.rstrip()}\n\n{clock}"
             print(f"\n== {model} ({pname}) [{args.label}]", flush=True)
             try:
-                rows = bench(http, model, system)
+                rows = bench(http, model, system, args.options)
             except httpx.HTTPError as exc:
                 print(f"   failed: {exc}")
                 continue
