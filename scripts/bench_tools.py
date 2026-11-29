@@ -5,7 +5,7 @@ conversation with the persona and the clock as the system prompt. Scored automat
 right number of seconds, a label that names the thing. A fourth request that needs no tool checks
 the model doesn't call it anyway.
 
-    .venv\\Scripts\\python.exe scripts\\bench_tools.py [--models a b] [--think]
+    .venv\\Scripts\\python.exe scripts\\bench_tools.py [--models a b] [--think] [--options JSON]
 
 By default thinking is off, as Jarvis sends it; --think turns it on for models that can think.
 
@@ -49,12 +49,15 @@ CASES = [
 ]
 
 
-def check(http: httpx.Client, model: str, system: str, think: bool | None, case) -> dict:
+def check(http: httpx.Client, model: str, system: str, think: bool | None, case,
+          options: dict | None = None) -> dict:
     request, want_s, want_word = case
     body = {"model": model, "stream": False, "keep_alive": "5m", "tools": [TOOL],
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": request}]}
     if think is not None:
         body["think"] = think
+    if options:
+        body["options"] = options
     t0 = time.perf_counter()
     r = http.post(f"{URL}/api/chat", json=body)
     r.raise_for_status()
@@ -84,6 +87,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--models", nargs="*", default=["qwen3.5:9b", "gemma4:12b"])
     ap.add_argument("--think", action="store_true", help="let models that can think, think")
+    ap.add_argument("--options", type=json.loads, default=None, help="Ollama options as JSON")
     args = ap.parse_args()
 
     clock = f"Current local time: {datetime.now():%A %d %B %Y, %H:%M}."
@@ -96,7 +100,7 @@ def main() -> int:
             score = 0
             try:
                 for case in CASES:
-                    res = check(http, model, system, think, case)
+                    res = check(http, model, system, think, case, args.options)
                     score += res["ok"]
                     print(f"   [{'PASS' if res['ok'] else 'FAIL'}] {res['request']}  ({res['secs']}s)")
                     print(f"          {res['why']}; calls={json.dumps(res['calls'])}")
