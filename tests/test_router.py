@@ -183,7 +183,7 @@ def test_cloud_brain_with_work_tag_is_config_error():
 
 def test_remote_ollama_is_not_local():
     cfg = example_cfg()
-    cfg["brains"]["local"]["base_url"] = "http://192.168.1.50:11434"
+    cfg["brains"]["local"]["host"] = "http://192.168.1.50:11434"
     with pytest.raises(ConfigError, match="law 8"):
         load_shelf(cfg)
 
@@ -205,14 +205,14 @@ def test_third_party_brain_is_talk_only():
 def test_v1_config_migrates():
     v1 = {"data_dir": "x", "brains": [{"name": "l", "provider": "ollama", "model": "m", "tier": "local"}]}
     cfg, start = migrate(v1)
-    assert start == 1 and cfg["config_version"] == 3
+    assert start == 1 and cfg["config_version"] == 4
     assert cfg["memory"]["embedding_model"] == "BAAI/bge-small-en-v1.5"
     assert cfg["boot_brain"] == "l" and "work" in cfg["brains"]["l"]["allowed_tags"]
 
 
 def test_v2_config_gains_a_memory_section():
     cfg, start = migrate({"config_version": 2, "data_dir": "x", "brains": {}})
-    assert start == 2 and cfg["config_version"] == 3 and cfg["memory"]["top_k"] == 4
+    assert start == 2 and cfg["config_version"] == 4 and cfg["memory"]["top_k"] == 4
 
 
 def test_routing_words_never_reach_the_brain(tmp_path):
@@ -448,7 +448,7 @@ def test_num_batch_goes_to_chat_warm_up_and_fallback_alike():
         return _ollama_ok([], model="qwen3.5:4b")(req)
 
     http = httpx.Client(transport=httpx.MockTransport(handler))
-    brain = _brain(num_batch=128)
+    brain = _brain(options=(("num_batch", 128),))
     warm_up(brain, LiveStatus(ok=True), http=http)
     send(brain, [{"role": "user", "content": "hi"}], status=LiveStatus(ok=True, fallback_ok=True), http=http)
     assert len(seen) == 3 and all(b["options"] == {"num_batch": 128} for b in seen)
@@ -465,7 +465,7 @@ def test_no_num_batch_sends_no_options():
 def test_bad_num_batch_is_a_config_error(value):
     from core.brains import _brain_from_entry
     with pytest.raises(ConfigError, match="num_batch"):
-        _brain_from_entry("local", {"provider": "ollama", "model": "m", "num_batch": value})
+        _brain_from_entry("local", {"provider": "ollama", "model": "m", "options": {"num_batch": value}})
 
 
 def test_num_batch_is_ollama_only():
@@ -522,10 +522,12 @@ def test_release_unloads_only_this_brains_loaded_models():
 # ---------------------------------------------------------------- the local brain choice
 
 
-def test_example_config_local_brain_is_gemma_with_small_qwen_fallback():
-    # Decision 2026-11-28: gemma4:12b answers locally; qwen3.5:4b steps in when memory is short.
+def test_example_config_local_brain_is_gemma_e2b_on_the_cpu():
+    # Decision 2026-11-30 (docs/perf/memory-2.0.md): gemma4:12b doesn't fit the laptop; gemma4:e2b,
+    # CPU only, context 4096, answers away from home and in work chats. No fallback model.
     local = load_shelf(example_cfg()).get("local")
-    assert local.model == "gemma4:12b" and local.fallback_model == "qwen3.5:4b"
+    assert local.model == "gemma4:e2b" and local.fallback_model is None
+    assert dict(local.options) == {"num_gpu": 0, "num_ctx": 4096}
     assert local.is_local and "work" in local.allowed_tags
 
 

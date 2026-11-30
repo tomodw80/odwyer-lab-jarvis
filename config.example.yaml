@@ -4,7 +4,7 @@
 # under service "jarvis" and referenced by key_name.
 
 # Shape version (law 13). Older shapes are migrated automatically on load.
-config_version: 3
+config_version: 4
 
 # Where Jarvis keeps its data (must be outside the repo).
 # Default: %USERPROFILE%\JarvisData
@@ -21,22 +21,56 @@ data_dir: "%USERPROFILE%\\JarvisData"
 #   max_tokens:     reply cap (thinking counts toward it on Claude, so don't set it low)
 #   effort:         anthropic only: low | medium | high | xhigh | max
 #   think:          ollama only: let the model think before answering
-#   num_batch:      ollama only: prompt batch size. 128 lets gemma4 reuse its cache up to ~130
-#                   tokens before the end of the prompt (512, the default, stops 512 before).
-#                   64 is too small for gemma4's image encoder and won't load.
+#   host:           ollama only: where Ollama runs. Leave it out for this laptop
+#                   (http://127.0.0.1:11434). Any other host, a box on the home network included,
+#                   counts as off the laptop (law 8): it can never have work content, and personal
+#                   content only if privacy.personal_allowed_cloud_brains names it. A blank host
+#                   counts as off the laptop too, and a switched-on brain can't have one.
+#   options:        ollama only: load options sent with every call, warm-up included.
+#                   num_gpu:   layers on the GPU. 0 = CPU only. On the laptop's iGPU a model is held
+#                              twice (GPU buffers plus the mapped file), so CPU only saves ~3 GB.
+#                   num_ctx:   context length in tokens. 4096 fits the longest prompt seen (1947).
+#                   num_batch: prompt batch size. 128 let gemma4:12b reuse its cache up to ~130
+#                              tokens before the end of the prompt.
+#   enabled:        false switches a brain off: it is never checked, loaded or asked.
 #   fallback_model: ollama only: used if the main model won't fit in memory (preflight fails if it's missing)
 #   talk_only:      law 7 brains (third-party, uncensored): no tools, public content only.
 #                   openai_compatible brains are always talk-only.
+# Only the boot brain is loaded at startup. Another local brain loads only when asked for by name.
 brains:
+  # The laptop brain, for away from home and work chats (decision 2026-11-30, docs/perf/memory-2.0.md).
   local:
     provider: ollama
-    model: gemma4:12b
-    fallback_model: qwen3.5:4b
+    model: gemma4:e2b
     key_name: none
     allowed_tags: [public, personal, work]
     tools_allowed: true
     think: false
-    num_batch: 128
+    options: {num_gpu: 0, num_ctx: 4096}
+    price_usd_per_mtok: {in: 0, out: 0}
+
+  # CPU-only alternative on the laptop ("use the qwen brain"). Better at tool calls, makes up more.
+  local_qwen:
+    provider: ollama
+    model: qwen3.5:4b
+    key_name: none
+    allowed_tags: [public, personal, work]
+    tools_allowed: true
+    think: false
+    options: {num_gpu: 0, num_ctx: 4096}
+    price_usd_per_mtok: {in: 0, out: 0}
+
+  # A GPU box on the home network ("use the home brain"). Switched off until it exists: fill in
+  # host and model, then set enabled: true. It is off the laptop, so it never sees work content.
+  home:
+    enabled: false
+    provider: ollama
+    host: ""
+    model: ""
+    key_name: none
+    allowed_tags: [public, personal]
+    tools_allowed: false
+    think: false
     price_usd_per_mtok: {in: 0, out: 0}
 
   cloud_fast:

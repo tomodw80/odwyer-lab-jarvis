@@ -6,7 +6,9 @@ Laws enforced here (in code, not by the model):
      never substituted
   7  third-party brains (openai_compatible, or anything marked talk_only) get no tools and
      public content only
-  8  a brain that is not on this machine can never be given work content
+  8  a brain that is not on this machine can never be given work content. "This machine" means an
+     Ollama brain whose host is 127.0.0.1, localhost or ::1. Any other host (a GPU box on Tom's
+     network included) counts as off the laptop, exactly like a cloud brain; so does a blank host.
   9  API keys come from Windows Credential Manager (keyring service "jarvis")
 """
 
@@ -52,16 +54,31 @@ class Brain:
     max_tokens: int = 16000
     effort: str | None = None  # anthropic only: output_config.effort
     think: bool | None = None  # ollama only: let the model think before answering
-    num_batch: int | None = None  # ollama only: prompt batch size; also where the SWA cache checkpoints land
+    # ollama only: load options sent on every call, as sorted (name, value) pairs (see OLLAMA_OPTIONS)
+    options: tuple = ()
     talk_only: bool = False
+    enabled: bool = True
 
     @property
     def is_local(self) -> bool:
-        """True only for an Ollama brain served from this machine."""
+        """True only for an Ollama brain served from this machine (law 8).
+
+        base_url is the Ollama host for ollama brains; None means the default, this laptop. A blank
+        host is never local: an address nobody has filled in can't be trusted with anything private."""
         if self.provider != "ollama":
             return False
-        host = urlparse(self.base_url or DEFAULT_OLLAMA_URL).hostname or ""
+        url = DEFAULT_OLLAMA_URL if self.base_url is None else self.base_url
+        if not url:
+            return False
+        try:
+            host = urlparse(url).hostname or ""
+        except ValueError:
+            return False
         return host in LOCAL_HOSTS
+
+    @property
+    def num_batch(self) -> int | None:
+        return dict(self.options).get("num_batch")
 
     @property
     def aliases(self) -> set[str]:
@@ -96,13 +113,71 @@ class Receipt:
 
 # ---------------------------------------------------------------- shelf
 
+# Ollama load options a brain may carry, and the smallest value each accepts.
+#   num_gpu   layers on the GPU; 0 = CPU only (on the laptop's iGPU the model is held twice)
+#   num_ctx   context length in tokens
+#   num_batch prompt batch size; for gemma4 also where the cache checkpoints land
+OLLAMA_OPTIONS = {"num_gpu": 0, "num_ctx": 512, "num_batch": 1}
+
+
+def _options(name: str, raw) -> tuple:
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise ConfigError(f"brains.{name}.options must be a mapping, like {{num_gpu: 0, num_ctx: 4096}}.")
+    out = {}
+    for key, value in raw.items():
+        if key not in OLLAMA_OPTIONS:
+            raise ConfigError(
+                f"brains.{name}.options.{key} isn't supported; use {', '.join(OLLAMA_OPTIONS)}."
+            )
+        low = OLLAMA_OPTIONS[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < low:
+            raise ConfigError(f"brains.{name}.options.{key} must be a whole number of at least {low}.")
+        out[key] = value
+    if "num_batch" in out and "num_ctx" in out and out["num_batch"] > out["num_ctx"]:
+        raise ConfigError(f"brains.{name}.options.num_batch can't be bigger than num_ctx.")
+    return tuple(sorted(out.items()))
+
+
+def _ollama_host(name: str, e: dict) -> str:
+    """The Ollama address: missing means this laptop; blank stays blank (and is never local)."""
+    if "base_url" in e:
+        raise ConfigError(f"brains.{name}: Ollama brains name their address with host, not base_url.")
+    if "host" not in e:
+        return DEFAULT_OLLAMA_URL
+    host = str(e.get("host") or "").strip()
+    if not host:
+        return ""
+    try:
+        parsed = urlparse(host)
+        ok = parsed.scheme in ("http", "https") and bool(parsed.hostname)
+        parsed.port  # noqa: B018 - raises ValueError on a bad port
+    except ValueError:
+        ok = False
+    if not ok:
+        raise ConfigError(f"brains.{name}.host must look like http://192.168.1.20:11434.")
+    return host.rstrip("/")
+
 
 def _brain_from_entry(name: str, e: dict) -> Brain:
     provider = e.get("provider")
     if provider not in PROVIDERS:
         raise ConfigError(f"brains.{name}.provider must be one of {', '.join(PROVIDERS)}.")
-    if not e.get("model"):
+    enabled = e.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError(f"brains.{name}.enabled must be true or false.")
+    if enabled and not e.get("model"):
         raise ConfigError(f"brains.{name}.model is missing.")
+    if provider != "ollama":
+        for key in ("host", "options", "num_batch"):
+            if key in e:
+                raise ConfigError(f"brains.{name}.{key} is only supported for ollama brains.")
+    if "num_batch" in e:
+        raise ConfigError(f"brains.{name}.num_batch now lives under options (config version 4).")
+    base_url = _ollama_host(name, e) if provider == "ollama" else e.get("base_url")
+    if provider == "ollama" and enabled and not base_url:
+        raise ConfigError(f"brains.{name}.host is blank. Fill it in, or set enabled: false.")
     tags = e.get("allowed_tags") or []
     bad = [t for t in tags if t not in TAGS]
     if bad:
@@ -115,25 +190,29 @@ def _brain_from_entry(name: str, e: dict) -> Brain:
     brain = Brain(
         name=name,
         provider=provider,
-        model=str(e["model"]),
+        model=str(e.get("model") or ""),
         allowed_tags=frozenset(tags),
         tools_allowed=bool(e.get("tools_allowed", False)),
         price_in=float(price.get("in", 0)),
         price_out=float(price.get("out", 0)),
         key_name=key_name,
-        base_url=e.get("base_url"),
+        base_url=base_url,
         fallback_model=e.get("fallback_model"),
         max_tokens=int(e.get("max_tokens", 16000)),
         effort=e.get("effort"),
         think=e.get("think"),
-        num_batch=_num_batch(name, e.get("num_batch")),
+        options=_options(name, e.get("options")) if provider == "ollama" else (),
         talk_only=bool(e.get("talk_only", False)) or provider == "openai_compatible",
+        enabled=enabled,
     )
 
-    # Law 8: work content is local-only, and no config setting can change that.
+    # Law 8: work content is local-only, and no config setting can change that. This holds for
+    # switched-off brains too, so one can't be readied for work and switched on later.
     if "work" in brain.allowed_tags and not brain.is_local:
+        where = "isn't on this laptop" if brain.provider == "ollama" else "is a cloud brain"
         raise ConfigError(
-            f"brains.{name}: work content is local-only (law 8). Remove 'work' from allowed_tags."
+            f"brains.{name}: work content is local-only (law 8), and this brain {where}. "
+            "Remove 'work' from allowed_tags."
         )
     # Law 7: third-party / uncensored brains are talk-only.
     if brain.talk_only:
@@ -149,34 +228,30 @@ def _brain_from_entry(name: str, e: dict) -> Brain:
         raise ConfigError(f"brains.{name}.base_url is required for openai_compatible.")
     if provider != "ollama" and brain.fallback_model:
         raise ConfigError(f"brains.{name}.fallback_model is only supported for ollama brains.")
-    if provider != "ollama" and brain.num_batch is not None:
-        raise ConfigError(f"brains.{name}.num_batch is only supported for ollama brains.")
     return brain
-
-
-def _num_batch(name: str, value) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ConfigError(f"brains.{name}.num_batch must be a whole number above 0, like 128.")
-    return value
 
 
 def _ollama_options(brain: Brain) -> dict:
     """Load options sent on every Ollama call, warm-up included: Ollama reloads the model
     whenever these change, so warm-up and chat must agree."""
-    return {"num_batch": brain.num_batch} if brain.num_batch else {}
+    return dict(brain.options)
 
 
 @dataclass
 class Shelf:
-    brains: dict[str, Brain]
+    brains: dict[str, Brain]  # switched-on brains only: the only ones that can be checked or asked
     boot_brain: str
     personal_allowed_cloud: frozenset
     usd_to_eur: float
+    disabled: dict[str, Brain] = field(default_factory=dict)  # enabled: false in config.yaml
 
     def get(self, name: str) -> Brain | None:
         return self.brains.get(name)
+
+    def find_disabled(self, word: str) -> Brain | None:
+        word = word.strip().lower()
+        hits = [b for n, b in self.disabled.items() if n == word or word in b.aliases]
+        return hits[0] if len(hits) == 1 else None
 
     @property
     def boot(self) -> Brain:
@@ -195,8 +270,11 @@ def load_shelf(cfg: dict) -> Shelf:
         raise ConfigError(
             "No brains on the shelf. Copy the brains section from config.example.yaml."
         )
-    brains = {name: _brain_from_entry(name, e or {}) for name, e in entries.items()}
+    every = {name: _brain_from_entry(name, e or {}) for name, e in entries.items()}
+    brains = {n: b for n, b in every.items() if b.enabled}
     boot = cfg.get("boot_brain")
+    if boot in every and boot not in brains:
+        raise ConfigError(f"boot_brain '{boot}' is switched off (enabled: false).")
     if boot not in brains:
         raise ConfigError(f"boot_brain '{boot}' is not on the shelf.")
     if not brains[boot].is_local:
@@ -208,6 +286,7 @@ def load_shelf(cfg: dict) -> Shelf:
         boot_brain=boot,
         personal_allowed_cloud=frozenset(privacy.get("personal_allowed_cloud_brains") or []),
         usd_to_eur=float(meter.get("usd_to_eur", 0.86)),
+        disabled={n: b for n, b in every.items() if not b.enabled},
     )
 
 
@@ -241,7 +320,11 @@ def _key_for(brain: Brain, secret_getter) -> str:
 
 
 def _ollama_url(brain: Brain) -> str:
-    return (brain.base_url or DEFAULT_OLLAMA_URL).rstrip("/")
+    if brain.base_url is None:
+        return DEFAULT_OLLAMA_URL
+    if not brain.base_url:
+        raise BrainError(f"{brain.name} has no host in config.yaml.")
+    return brain.base_url.rstrip("/")
 
 
 def _in_ollama_list(model: str, names: set[str]) -> bool:
@@ -635,6 +718,31 @@ def _send_openai_compatible(brain, messages, system, http, secret_getter) -> Rec
         stop_reason=choice.get("finish_reason") or "",
         reply_id=str(data.get("id") or ""),
     )
+
+
+def check_options(brain: Brain, *, http: httpx.Client | None = None) -> tuple[bool, str]:
+    """Preflight: are this Ollama brain's load options valid for its model? Reads the model's
+    details with /api/show, which never loads it. Free, and nothing is asked."""
+    if brain.provider != "ollama":
+        return True, f"{brain.name}: no load options (not an ollama brain)"
+    opts = dict(brain.options)
+    shown = ", ".join(f"{k} {v}" for k, v in sorted(opts.items())) or "Ollama's defaults"
+    http = http or httpx.Client(timeout=15)
+    try:
+        r = http.post(f"{_ollama_url(brain)}/api/show", json={"model": brain.model})
+    except (httpx.HTTPError, BrainError) as exc:
+        return False, f"{brain.name}: can't read {brain.model}'s details ({type(exc).__name__})"
+    if r.status_code != 200:
+        return False, f"{brain.name}: Ollama has no details for {brain.model} (HTTP {r.status_code})"
+    info = (r.json() or {}).get("model_info") or {}
+    trained = next((v for k, v in info.items() if k.endswith(".context_length") and isinstance(v, int)), None)
+    if "num_ctx" in opts and trained and opts["num_ctx"] > trained:
+        return False, (f"{brain.name}: num_ctx {opts['num_ctx']} is more than {brain.model} was trained "
+                       f"for ({trained})")
+    blocks = next((v for k, v in info.items() if k.endswith(".block_count") and isinstance(v, int)), None)
+    if opts.get("num_gpu") and blocks and opts["num_gpu"] > blocks + 1:
+        return False, f"{brain.name}: num_gpu {opts['num_gpu']} is more layers than {brain.model} has ({blocks})"
+    return True, f"{brain.name}: {brain.model} options valid ({shown}), not loaded"
 
 
 def ping(brain: Brain, status: LiveStatus) -> tuple[bool, str]:

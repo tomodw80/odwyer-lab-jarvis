@@ -4,6 +4,8 @@ Version history
   1  (no config_version key) brains was a list of {name, provider, model, tier}.
   2  brains is a mapping of name -> entry; boot_brain and meter added.
   3  memory section added (embedding_model, top_k, min_score) for the notes vault.
+  4  Ollama brains: host (was base_url) and options {num_gpu, num_ctx, num_batch} (num_batch was
+     a top-level brain key); any brain can be switched off with enabled: false.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from pathlib import Path
 
 import yaml
 
-CONFIG_VERSION = 3
+CONFIG_VERSION = 4
 REPO_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = REPO_DIR / "config.yaml"
 
@@ -56,7 +58,26 @@ def _migrate_v2_to_v3(cfg: dict) -> dict:
     return cfg
 
 
-MIGRATIONS = {1: _migrate_v1_to_v2, 2: _migrate_v2_to_v3}
+def _migrate_v3_to_v4(cfg: dict) -> dict:
+    """Ollama brains: base_url becomes host, num_batch moves into options. Models and tags are
+    left exactly as Tom set them: a migration never changes which brain answers (law 3)."""
+    cfg = copy.deepcopy(cfg)
+    brains = cfg.get("brains")
+    if isinstance(brains, dict):
+        for entry in brains.values():
+            if not isinstance(entry, dict) or entry.get("provider") != "ollama":
+                continue
+            if "base_url" in entry:
+                entry["host"] = entry.pop("base_url")
+            if "num_batch" in entry:
+                options = entry.setdefault("options", {}) or {}
+                options["num_batch"] = entry.pop("num_batch")
+                entry["options"] = options
+    cfg["config_version"] = 4
+    return cfg
+
+
+MIGRATIONS = {1: _migrate_v1_to_v2, 2: _migrate_v2_to_v3, 3: _migrate_v3_to_v4}
 
 
 def migrate(cfg: dict) -> tuple[dict, int]:
