@@ -372,7 +372,7 @@ def test_remember_ask_forget_ask(tmp_path, vault):
     assert not sender.calls  # remembering is code, not a brain
 
     asyncio.run(core.ask("when do the bins go out?", "personal", 2))
-    ans = [m for m in sent if m["type"] == "answer"][-1]
+    ans = [m for m in sent if m["type"] == "done"][-1]
     assert any(s["note"].startswith("captures/") for s in ans["sources"])
     assert FACT in sender.calls[-1][1][-1]["content"]
 
@@ -384,7 +384,7 @@ def test_remember_ask_forget_ask(tmp_path, vault):
     assert done["confirmed"] and "short-term memory" in done["message"] and core.history == []
 
     asyncio.run(core.ask("when do the bins go out?", "personal", 4))
-    ans = [m for m in sent if m["type"] == "answer"][-1]
+    ans = [m for m in sent if m["type"] == "done"][-1]
     assert not any(s["note"].startswith("captures/") for s in ans["sources"])
     assert FACT not in json.dumps(sender.calls[-1][1])  # not in the notes, not in the history
 

@@ -21,6 +21,13 @@ the conversation history carry the right tag, and the answer lists the notes it 
 
 After the reply, the action-claim check (law 1, core/claims.py): a reply that says it did
 something when no tool ran this turn gets a warning line, and a "claim" line in the audit log.
+
+Streaming (ask_stream): the same decisions, then the reply comes out a sentence at a time through
+the sentence gate. Each sentence is checked by core/claims.py before it is released; one that
+claims an action no tool performed is released flagged (shown as a warning, never as plain text,
+and marked speak=False so a voice skips it). The whole-reply check still runs at the end.
+Stand-down or a newer message closes the connection to the brain, and a paid brain's partial
+reply is still billed, on a conservative count.
 """
 
 from __future__ import annotations
@@ -28,13 +35,17 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass, field
+from typing import Callable
 
 from core.audit import AuditError
-from core.brains import TAGS, Brain, BrainError, LiveStatus, Receipt, Shelf, load_persona, send
+from core.brains import (
+    TAGS, Brain, BrainError, LiveStatus, Receipt, Shelf, StreamHandle, load_persona, send, stream,
+)
 from core.claims import check_reply
 from core.killswitch import StoodDown
 from core.memory import raise_tag
 from core.meter import Meter, MeterError
+from core.sentences import SentenceSplitter
 
 _CHOICE = re.compile(r"\buse (?:the )?([a-z][\w ]*?) brain\b", re.IGNORECASE)
 # The same phrase plus the little words that join it to the question ("to", "for this:", ", ").
@@ -58,6 +69,38 @@ class Answer:
     warning: str | None = None  # set when the reply claims an action no tool carried out (law 1)
     tag: str | None = None  # the request's tag, raised to the most private note it used
     sources: list[dict] = field(default_factory=list)  # the notes the brain was given
+    ended: str = "completed"  # streams: completed | stopped | cancelled
+    sentences: int = 0  # streams: units released
+    flagged: int = 0  # streams: units released flagged by the claim check
+    first_seconds: float | None = None  # streams: from the call starting to the first sentence
+    words: int = 0  # streams: words of visible text written
+    words_per_second: float | None = None  # streams: writing speed, first word to last (voice margin)
+    stop_seconds: float | None = None  # streams: from the stop to the brain's connection closing
+
+
+@dataclass
+class _Prepared:
+    """Everything decided before a brain is called: the same for ask() and ask_stream()."""
+    brain: Brain
+    tag: str
+    question: str
+    messages: list[dict]
+    kwargs: dict
+    notes: list[str]
+    sources: list[dict]
+
+
+def _whole_reply_streamer(sender):
+    def streamer(brain, messages, *, on_text, handle, **kwargs):
+        receipt = sender(brain, messages, **kwargs)
+        if not handle.cancelled.is_set():
+            on_text(receipt.text)
+        handle.model = receipt.model
+        handle.receipt = receipt
+        handle.closed_at = time.perf_counter()
+        handle.closed.set()
+        return receipt
+    return streamer
 
 
 def strip_choice(text: str) -> str:
@@ -84,12 +127,15 @@ def parse_choice(text: str) -> str | None:
 
 class Router:
     def __init__(self, shelf: Shelf, statuses: dict[str, LiveStatus], meter: Meter, sender=send,
-                 audit=None, switch=None, recall=None):
+                 audit=None, switch=None, recall=None, streamer=None):
         self.shelf = shelf
         self.recall = recall  # (question, tag, allowed tags) -> (Recall | None, notes); see core.memory
         self.statuses = statuses
         self.meter = meter
         self.sender = sender
+        # A router given only a sender (tests, a brain that can't stream) streams the whole reply
+        # as one piece through the same sentence gate.
+        self.streamer = streamer or (stream if sender is send else _whole_reply_streamer(sender))
         self.audit = audit
         self.switch = switch
 
@@ -160,20 +206,22 @@ class Router:
     # -- ask -----------------------------------------------------------
 
     def _log(self, tag: str, brain: Brain | None, result: str, receipt: Receipt | None = None,
-             seconds: float = 0.0) -> None:
+             seconds: float = 0.0, **counts) -> None:
+        """counts: numbers only (sentences, flagged, ...), never content (law 12)."""
         if self.audit is None:
             return
         try:
             if receipt is not None:
-                self.audit.brain(brain=receipt.brain, model=receipt.model, tag=tag,
+                self.audit.brain(brain=receipt.brain, model=receipt.model or None, tag=tag,
                                  tokens_in=receipt.tokens_in, tokens_out=receipt.tokens_out,
                                  cost_eur=receipt.cost_eur, cost_usd=receipt.cost_usd,
                                  seconds=receipt.seconds, result=result,
-                                 receipt=receipt.reply_id or f"reply from {receipt.model}")
+                                 receipt=receipt.reply_id or (f"reply from {receipt.model}" if receipt.model
+                                                              else None), **counts)
             else:
                 # No reply, so no model id to report: never fill it in from config (law 2).
                 self.audit.brain(brain=brain.name if brain else None, model=None, tag=tag,
-                                 seconds=seconds, result=result)
+                                 seconds=seconds, result=result, **counts)
         except AuditError:
             pass  # talk only; tool calls are the ones that fail closed
 
@@ -188,10 +236,9 @@ class Router:
         except AuditError:
             pass
 
-    def ask(self, text: str, tag: str, explicit: str | None = None, history: list[dict] | None = None,
-            tools_ran: int = 0) -> Answer:
-        """tools_ran: tool calls that ran and returned a receipt in this turn. Brains can't call
-        tools yet, so it is 0 for now; the tool loop must pass the real count when it lands."""
+    def _prepare(self, text: str, tag: str, explicit: str | None,
+                 history: list[dict] | None) -> _Prepared | Answer:
+        """Route, apply the privacy rules and recall notes. Returns an Answer only to refuse."""
         r = self.route(tag, text, explicit)
         if r.brain is None:
             self._log(tag, None, "refused")
@@ -216,6 +263,17 @@ class Router:
             status=self.statuses.get(r.brain.name),
             usd_to_eur=self.shelf.usd_to_eur,
         )
+        return _Prepared(r.brain, tag, question, messages, kwargs, notes, sources)
+
+    def ask(self, text: str, tag: str, explicit: str | None = None, history: list[dict] | None = None,
+            tools_ran: int = 0) -> Answer:
+        """tools_ran: tool calls that ran and returned a receipt in this turn. Brains can't call
+        tools yet, so it is 0 for now; the tool loop must pass the real count when it lands."""
+        prep = self._prepare(text, tag, explicit, history)
+        if isinstance(prep, Answer):
+            return prep
+        r, tag, question, messages, kwargs = prep, prep.tag, prep.question, prep.messages, prep.kwargs
+        notes, sources = prep.notes, prep.sources
         started = time.perf_counter()
         try:
             if self.switch is not None:
@@ -239,3 +297,100 @@ class Router:
             self._log_false_claim(tag, receipt, claim.claims, tools_ran)
         return Answer(receipt, None, notes + receipt.notes, question, warning=claim.warning, tag=tag,
                       sources=sources)
+
+    # -- streaming -----------------------------------------------------
+
+    def ask_stream(self, text: str, tag: str, explicit: str | None = None,
+                   history: list[dict] | None = None, tools_ran: int = 0,
+                   on_event: Callable[[dict], None] | None = None,
+                   handle: StreamHandle | None = None) -> Answer:
+        """ask(), a sentence at a time. on_event gets, from the worker thread:
+             {"kind": "start", "brain": name}                       as the brain call begins
+             {"kind": "draft", "text"}       each new piece as it arrives: NOT yet checked, so the
+                                             window shows it dimmed and a voice never gets it
+             {"kind": "sentence", "n", "text", "unit", "flagged", "claims", "speak"}  per unit
+        handle.cancel("cancelled") stops it for a newer message; stand-down stops it too.
+        The returned Answer says how it ended, and its receipt carries what was really shown."""
+        on_event = on_event or (lambda _e: None)
+        handle = handle or StreamHandle()
+        prep = self._prepare(text, tag, explicit, history)
+        if isinstance(prep, Answer):
+            return prep
+        brain, tag = prep.brain, prep.tag
+        splitter = SentenceSplitter()
+        released: list[str] = []
+        counts = {"sentences": 0, "flagged": 0}
+        clock = {"start": time.perf_counter(), "first": None, "first_word": None, "last_word": None}
+
+        def release(units) -> None:
+            for u in units:
+                if handle.cancelled.is_set():
+                    return  # nothing more is shown once Tom has stopped it
+                check = check_reply(u.text, tools_ran)
+                counts["sentences"] += 1
+                counts["flagged"] += int(check.false_claim)
+                if clock["first"] is None:
+                    clock["first"] = round(time.perf_counter() - clock["start"], 3)
+                released.append(u.text)
+                on_event({"kind": "sentence", "n": counts["sentences"], "text": u.text, "unit": u.kind,
+                          "flagged": check.false_claim, "claims": list(check.claims),
+                          # a voice says plain sentences only: never a flagged claim, never code
+                          "speak": u.kind == "text" and not check.false_claim})
+
+        def on_text(piece: str) -> None:
+            if handle.cancelled.is_set():
+                return
+            now = time.perf_counter()
+            if clock["first_word"] is None and piece.strip():
+                clock["first_word"] = now
+            clock["last_word"] = now
+            on_event({"kind": "draft", "text": piece})
+            release(splitter.feed(piece))
+
+        on_event({"kind": "start", "brain": brain.name})
+        call = lambda: self.streamer(brain, prep.messages, on_text=on_text, handle=handle,  # noqa: E731
+                                     **prep.kwargs)
+        stood_down = False
+        try:
+            if self.switch is not None:
+                receipt = self.switch.run(call, name=f"brain-{brain.name}", allow_when_stopped=True,
+                                          on_cancel=lambda: handle.cancel("stopped"))
+            else:
+                receipt = call()
+        except StoodDown:
+            stood_down = True
+            handle.cancel("stopped")
+            handle.closed.wait(5)  # the connection closes in well under a second; the bill needs its counts
+            receipt = handle.receipt
+        except BrainError as exc:
+            self._log(tag, brain, "error", seconds=time.perf_counter() - clock["start"], streamed=True, **counts)
+            return Answer(None, f"{brain.name} couldn't answer: {exc}", prep.notes, tag=tag,
+                          sentences=counts["sentences"], flagged=counts["flagged"],
+                          first_seconds=clock["first"])
+        if receipt is None:  # the worker never got far enough to count anything
+            receipt = Receipt(text="", brain=brain.name, model="", tokens_in=0, tokens_out=0, cost_usd=0.0,
+                              cost_eur=0.0, seconds=round(time.perf_counter() - clock["start"], 2),
+                              ended="stopped")
+        ended = "stopped" if stood_down else receipt.ended
+        if ended == "completed":
+            release(splitter.flush())
+        receipt.text = "".join(released)  # what Tom really saw, thinking already removed
+        receipt.ended = ended
+        words = len(receipt.text.split())
+        span = (clock["last_word"] - clock["first_word"]) if clock["first_word"] else 0.0
+        wps = round(words / span, 2) if span > 0.05 and words > 1 else None
+        if receipt.cost_eur > 0:  # partial replies too: stopping early never dodges the cap
+            self.meter.add(receipt.cost_eur, brain.name)
+        self._log(tag, brain, ended, receipt, streamed=True, estimated=receipt.estimated,
+                  first_sentence_s=clock["first"], stop_s=handle.stop_seconds, words=words,
+                  words_per_second=wps, **counts)
+        claim = check_reply(receipt.text, tools_ran)
+        if claim.false_claim:
+            self._log_false_claim(tag, receipt, claim.claims, tools_ran)
+        notes = prep.notes + receipt.notes
+        if receipt.estimated and receipt.cost_eur > 0:
+            notes.append(f"Stopped early: billed on a conservative count of {receipt.tokens_out} output tokens.")
+        return Answer(receipt, None, notes, prep.question, warning=claim.warning, tag=tag,
+                      sources=prep.sources, ended=ended, sentences=counts["sentences"],
+                      flagged=counts["flagged"], first_seconds=clock["first"],
+                      stop_seconds=handle.stop_seconds, words=words, words_per_second=wps)

@@ -14,6 +14,9 @@ Laws enforced here (in code, not by the model):
 
 from __future__ import annotations
 
+import json
+import math
+import threading
 import time
 from datetime import datetime
 from dataclasses import dataclass, field
@@ -23,6 +26,8 @@ from urllib.parse import urlparse
 import httpx
 
 from core.config import ConfigError, REPO_DIR
+from core.killswitch import StoodDown
+from core.sentences import ThinkFilter
 
 TAGS = ("public", "personal", "work")
 PROVIDERS = ("ollama", "anthropic", "openai_compatible")
@@ -33,6 +38,9 @@ REQUEST_TIMEOUT_S = 300
 # How long Ollama keeps a local model in memory after each request. While the app is open every
 # local call renews it; on Quit the app releases the model (keep_alive 0).
 KEEP_ALIVE = "30m"
+# A cancelled paid stream is billed on an upper bound, so stopping early can't dodge the spend cap:
+# the most of (characters seen / 2, chunks seen, seconds generating x this rate) output tokens.
+CANCEL_TOKENS_PER_S = 250
 
 
 class BrainError(Exception):
@@ -109,6 +117,76 @@ class Receipt:
     stop_reason: str = ""
     notes: list[str] = field(default_factory=list)
     reply_id: str = ""  # the provider's own id for this reply: the receipt in the audit log
+    ended: str = "completed"  # streams only: completed | stopped (stand down) | cancelled (new message)
+    estimated: bool = False  # token counts are a conservative estimate (a stream cut short)
+
+
+class StreamHandle:
+    """One streamed brain call, which any thread can stop.
+
+    cancel() marks it stopped, then closes the connection to the brain at once (the closers
+    registered with on_close), so the brain really stops generating; it never just hides text.
+    The stream fills in the counters as it goes, so a stopped paid call can still be billed.
+    """
+
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self.closed = threading.Event()  # set when stream() has returned, whatever happened
+        self.reason = ""
+        self.cancel_at: float | None = None
+        self.closed_at: float | None = None
+        self.started_at: float | None = None  # first event from the brain
+        self.receipt: Receipt | None = None
+        self.model = ""
+        self.reply_id = ""
+        self.tokens_in = 0
+        self.tokens_out = 0
+        self.chunks = 0
+        self.chars = 0  # visible and thinking characters received
+        self.exact_out = False  # tokens_out came from the provider, not an estimate
+        self._closers: list = []
+        self._lock = threading.Lock()
+
+    def on_close(self, fn) -> None:
+        with self._lock:
+            if not self.cancelled.is_set():
+                self._closers.append(fn)
+                return
+        _quietly(fn)
+
+    def cancel(self, reason: str = "stopped") -> None:
+        with self._lock:
+            if self.cancelled.is_set():
+                return
+            self.reason = reason
+            self.cancel_at = time.perf_counter()
+            self.cancelled.set()
+            closers, self._closers = list(self._closers), []
+        for fn in closers:
+            _quietly(fn)
+
+    @property
+    def stop_seconds(self) -> float | None:
+        if self.cancel_at is None or self.closed_at is None:
+            return None
+        return round(max(0.0, self.closed_at - self.cancel_at), 3)
+
+    def estimate_out(self) -> int:
+        """Output tokens for a stream cut short: an upper bound, never a guess low."""
+        if self.exact_out:
+            return self.tokens_out
+        busy = 0.0
+        if self.started_at is not None:
+            busy = (self.cancel_at or time.perf_counter()) - self.started_at
+        return max(self.tokens_out, self.chunks, math.ceil(self.chars / 2),
+                   math.ceil(busy * CANCEL_TOKENS_PER_S))
+
+
+def _quietly(fn) -> None:
+    try:
+        fn()
+    except Exception:  # noqa: BLE001 - closing an already-broken connection
+        pass
 
 
 # ---------------------------------------------------------------- shelf
@@ -501,6 +579,295 @@ def send(
     r.seconds = round(time.perf_counter() - started, 2)
     r.cost_usd, r.cost_eur = _cost(brain, r.tokens_in, r.tokens_out, usd_to_eur)
     return r
+
+
+def stream(
+    brain: Brain,
+    messages: list[dict],
+    *,
+    on_text,
+    handle: StreamHandle | None = None,
+    system: str | None = None,
+    status: LiveStatus | None = None,
+    usd_to_eur: float = 0.86,
+    http: httpx.Client | None = None,
+    secret_getter=None,
+    now: datetime | None = None,
+) -> Receipt:
+    """Like send(), but hands the reply over as it is written: on_text(str) with each new piece.
+
+    Only visible text reaches on_text: a model's reasoning field and any <think> section are
+    dropped here, so thinking is never shown, stored or spoken. handle.cancel() from any thread
+    closes the connection, and stream() returns what arrived, with ended="stopped" or
+    "cancelled" and, for paid brains, conservatively estimated tokens.
+    """
+    if status is not None and not status.ok:
+        raise BrainError(f"{brain.name} is unavailable: {status.reason}")
+    handle = handle or StreamHandle()
+    persona, history = system, messages
+
+    def framed(model: str) -> tuple[str | None, list[dict]]:
+        return frame(persona, history, now, brain, model)
+
+    system, messages = framed(brain.model)
+    think = ThinkFilter()
+    shown: list[str] = []
+    prompt_chars = len(system or "") + sum(len(str(m.get("content") or "")) for m in messages)
+
+    def visible(piece: str) -> None:
+        if handle.started_at is None:
+            handle.started_at = time.perf_counter()
+        handle.chunks += 1
+        handle.chars += len(piece)
+        text = think.feed(piece)
+        if text and not handle.cancelled.is_set():
+            shown.append(text)
+            on_text(text)
+
+    def hidden(piece: str) -> None:  # reasoning: counted for the bill, never shown
+        if handle.started_at is None:
+            handle.started_at = time.perf_counter()
+        handle.chunks += 1
+        handle.chars += len(piece)
+
+    started = time.perf_counter()
+    notes: list[str] = []
+    stop_reason = ""
+    try:
+        if brain.provider == "ollama":
+            stop_reason = _stream_ollama(brain, messages, system, status, http, handle, visible, hidden,
+                                         framed, notes)
+        elif brain.provider == "anthropic":
+            stop_reason = _stream_anthropic(brain, messages, system, status, secret_getter, handle,
+                                            visible, hidden, notes)
+        else:
+            stop_reason = _stream_openai_compatible(brain, messages, system, http, secret_getter, handle,
+                                                    visible, hidden)
+        tail = think.flush()
+        if tail and not handle.cancelled.is_set():
+            shown.append(tail)
+            on_text(tail)
+    except BaseException as exc:  # noqa: BLE001 - a closed connection is how a stop looks from here
+        if isinstance(exc, StoodDown):  # the kill switch raises this in our thread before it cancels
+            handle.cancel("stopped")
+        if not handle.cancelled.is_set():
+            raise
+    finally:
+        if handle.cancelled.is_set():
+            ended = "cancelled" if handle.reason == "cancelled" else "stopped"
+            if brain.price_in or brain.price_out:
+                handle.tokens_in = handle.tokens_in or math.ceil(prompt_chars / 2)
+                tokens_out, estimated = handle.estimate_out(), not handle.exact_out
+            else:
+                tokens_out, estimated = handle.tokens_out or handle.chunks, not handle.exact_out
+        else:
+            ended, tokens_out, estimated = "completed", handle.tokens_out, False
+        r = Receipt(text="".join(shown), brain=brain.name, model=handle.model, tokens_in=handle.tokens_in,
+                    tokens_out=tokens_out, cost_usd=0.0, cost_eur=0.0,
+                    seconds=round(time.perf_counter() - started, 2), stop_reason=stop_reason, notes=notes,
+                    reply_id=handle.reply_id, ended=ended, estimated=estimated)
+        r.cost_usd, r.cost_eur = _cost(brain, r.tokens_in, r.tokens_out, usd_to_eur)
+        handle.receipt = r
+        handle.closed_at = time.perf_counter()
+        handle.closed.set()
+    if ended == "completed" and not r.model:
+        raise BrainError(f"{brain.name}'s reply carried no model id; refusing to guess (law 2).")
+    return r
+
+
+def _open_stream(http: httpx.Client, handle: StreamHandle, url: str, **kw) -> httpx.Response:
+    """Start a streamed request, registered so handle.cancel() closes it from any thread."""
+    resp = http.send(http.build_request("POST", url, **kw), stream=True)
+    handle.on_close(resp.close)
+    return resp
+
+
+def _stream_ollama(brain, messages, system, status, http, handle, visible, hidden, framed, notes) -> str:
+    http = http or httpx.Client(timeout=httpx.Timeout(REQUEST_TIMEOUT_S, connect=10))
+    msgs = ([{"role": "system", "content": system}] if system else []) + list(messages)
+
+    def body(model: str, msgs: list[dict]) -> dict:
+        b = {"model": model, "messages": msgs, "stream": True, "keep_alive": KEEP_ALIVE}
+        if _ollama_options(brain):
+            b["options"] = _ollama_options(brain)
+        if brain.think is not None:
+            b["think"] = brain.think
+        return b
+
+    def start(model: str, msgs: list[dict]) -> httpx.Response:
+        try:
+            return _open_stream(http, handle, f"{_ollama_url(brain)}/api/chat", json=body(model, msgs))
+        except httpx.HTTPError as exc:
+            if handle.cancelled.is_set():
+                raise
+            raise BrainError(f"Ollama isn't answering at {_ollama_url(brain)} ({type(exc).__name__}).")
+
+    resp = start(brain.model, msgs)
+    if resp.status_code != 200:
+        resp.read()
+        err = _ollama_error(resp)
+        resp.close()
+        fallback_allowed = status.fallback_ok if status is not None else bool(brain.fallback_model)
+        if "memory" in err.lower() and brain.fallback_model and fallback_allowed:
+            notes.append(f"{brain.model} didn't fit in memory; fell back to {brain.fallback_model} (configured).")
+            fb_system, fb_messages = framed(brain.fallback_model)
+            msgs = ([{"role": "system", "content": fb_system}] if fb_system else []) + fb_messages
+            resp = start(brain.fallback_model, msgs)
+            if resp.status_code != 200:
+                resp.read()
+                raise BrainError(f"Ollama error: {_ollama_error(resp)[:200]}")
+        else:
+            raise BrainError(f"Ollama error: {err[:200]}")
+    stop_reason = ""
+    try:
+        for line in resp.iter_lines():
+            if handle.cancelled.is_set():
+                break
+            if not line.strip():
+                continue
+            data = json.loads(line)
+            if data.get("error"):
+                raise BrainError(f"Ollama error: {str(data['error'])[:200]}")
+            handle.model = data.get("model") or handle.model
+            msg = data.get("message") or {}
+            if msg.get("thinking"):
+                hidden(msg["thinking"])
+            if msg.get("content"):
+                visible(msg["content"])
+            if data.get("done"):
+                handle.tokens_in = int(data.get("prompt_eval_count") or 0)
+                handle.tokens_out = int(data.get("eval_count") or 0)
+                handle.exact_out = True
+                handle.reply_id = f"ollama:{data.get('created_at', '')}"
+                stop_reason = data.get("done_reason", "")
+                break
+    finally:
+        resp.close()
+    return stop_reason
+
+
+def _stream_anthropic(brain, messages, system, status, secret_getter, handle, visible, hidden, notes) -> str:
+    """Claude, streamed. Same request rules as _send_anthropic; text_delta is shown, thinking_delta
+    only counted. Usage: input from message_start, output from message_delta (exact at the end)."""
+    import anthropic
+
+    if messages and messages[-1].get("role") != "user":
+        raise BrainError("Conversation must end with Tom's message (no prefill on Claude).")
+    key = _key_for(brain, secret_getter)
+    client = anthropic.Anthropic(api_key=key, timeout=REQUEST_TIMEOUT_S, max_retries=2)
+    max_tokens = brain.max_tokens
+    if status is not None and status.model_max_tokens:
+        max_tokens = min(max_tokens, status.model_max_tokens)
+    kwargs = {"model": brain.model, "max_tokens": max_tokens, "messages": messages, "stream": True}
+    if system:
+        kwargs["system"] = system
+    if brain.effort:
+        kwargs["output_config"] = {"effort": brain.effort}
+    try:
+        events = client.messages.create(**kwargs)
+    except anthropic.AuthenticationError:
+        raise BrainError(f"Anthropic rejected the key '{brain.key_name}'.")
+    except anthropic.NotFoundError:
+        raise BrainError(f"Anthropic says model '{brain.model}' doesn't exist.")
+    except anthropic.RateLimitError:
+        raise BrainError("Anthropic rate limit hit; try again shortly.")
+    except anthropic.BadRequestError as exc:
+        raise BrainError(f"Anthropic refused the request: {exc.message[:200]}")
+    except anthropic.APIStatusError as exc:
+        raise BrainError(f"Anthropic error (HTTP {exc.status_code}).")
+    except anthropic.APIConnectionError:
+        if handle.cancelled.is_set():
+            raise
+        raise BrainError("Can't reach the Anthropic API (network).")
+    handle.on_close(events.close)
+    stop_reason = ""
+    try:
+        for ev in events:
+            if handle.cancelled.is_set():
+                break
+            kind = getattr(ev, "type", "")
+            if kind == "message_start":
+                m = ev.message
+                handle.model = getattr(m, "model", "") or handle.model
+                handle.reply_id = str(getattr(m, "id", "") or "")
+                u = getattr(m, "usage", None)
+                if u is not None:
+                    handle.tokens_in = ((getattr(u, "input_tokens", 0) or 0)
+                                        + (getattr(u, "cache_creation_input_tokens", 0) or 0)
+                                        + (getattr(u, "cache_read_input_tokens", 0) or 0))
+                    handle.tokens_out = getattr(u, "output_tokens", 0) or 0
+                if handle.started_at is None:
+                    handle.started_at = time.perf_counter()
+            elif kind == "content_block_delta":
+                d = ev.delta
+                if getattr(d, "type", "") == "text_delta":
+                    visible(d.text)
+                elif getattr(d, "type", "") == "thinking_delta":
+                    hidden(getattr(d, "thinking", "") or "")
+            elif kind == "message_delta":
+                u = getattr(ev, "usage", None)
+                if u is not None and getattr(u, "output_tokens", None) is not None:
+                    handle.tokens_out = u.output_tokens
+                stop_reason = getattr(ev.delta, "stop_reason", None) or stop_reason
+            elif kind == "message_stop":
+                handle.exact_out = True
+                break
+    except anthropic.APIStatusError as exc:
+        raise BrainError(f"Anthropic error mid-reply (HTTP {exc.status_code}).")
+    finally:
+        _quietly(events.close)
+    if stop_reason == "refusal":
+        notes.append("The model declined this request.")
+    elif stop_reason == "max_tokens":
+        notes.append(f"Reply was cut off at max_tokens={max_tokens}.")
+    return stop_reason
+
+
+def _stream_openai_compatible(brain, messages, system, http, secret_getter, handle, visible, hidden) -> str:
+    key = _key_for(brain, secret_getter)
+    http = http or httpx.Client(timeout=httpx.Timeout(REQUEST_TIMEOUT_S, connect=10))
+    msgs = ([{"role": "system", "content": system}] if system else []) + list(messages)
+    try:
+        resp = _open_stream(http, handle, f"{brain.base_url.rstrip('/')}/chat/completions",
+                            headers={"Authorization": f"Bearer {key}"},
+                            json={"model": brain.model, "messages": msgs, "max_tokens": brain.max_tokens,
+                                  "stream": True, "stream_options": {"include_usage": True}})
+    except httpx.HTTPError as exc:
+        if handle.cancelled.is_set():
+            raise
+        raise BrainError(f"{brain.name} isn't answering ({type(exc).__name__}).")
+    stop_reason = ""
+    try:
+        if resp.status_code != 200:
+            raise BrainError(f"{brain.name} error (HTTP {resp.status_code}).")
+        for line in resp.iter_lines():
+            if handle.cancelled.is_set():
+                break
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                handle.exact_out = handle.exact_out or bool(handle.tokens_out)
+                break
+            data = json.loads(payload)
+            handle.model = data.get("model") or handle.model
+            handle.reply_id = str(data.get("id") or handle.reply_id)
+            usage = data.get("usage") or {}
+            if usage:
+                handle.tokens_in = int(usage.get("prompt_tokens") or 0)
+                handle.tokens_out = int(usage.get("completion_tokens") or 0)
+                handle.exact_out = True
+            for choice in data.get("choices") or []:
+                delta = choice.get("delta") or {}
+                for field_name in ("reasoning_content", "reasoning"):
+                    if delta.get(field_name):
+                        hidden(str(delta[field_name]))
+                if delta.get("content"):
+                    visible(delta["content"])
+                stop_reason = choice.get("finish_reason") or stop_reason
+    finally:
+        resp.close()
+    return stop_reason
 
 
 def _ollama_chat(http: httpx.Client, brain: Brain, model: str, msgs: list[dict]) -> httpx.Response:

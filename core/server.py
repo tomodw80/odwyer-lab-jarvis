@@ -22,8 +22,30 @@ The app has a backstop on top: if we don't confirm a stand-down within 2 s, it e
 
 Messages, app -> core: hello, ask, stand_down, resume, selftest, approve, deny, meter, shutdown,
                        view, open_note, rearrange
-Messages, core -> app: ready, status, answer, refusal, approval, approvals_cleared, tool_result,
-                       stood_down, resumed, meter, warmed, notice, error, galaxy, recall
+Messages, core -> app: ready, status, stream, draft, sentence, done, answer, refusal, approval,
+                       approvals_cleared, tool_result, stood_down, resumed, meter, warmed, notice,
+                       error, galaxy, recall
+
+Replies stream in a sentence at a time (core/router.py's sentence gate):
+  stream     {type, id, brain}: the brain call has started (the brain's name, from routing)
+  draft      {type, id, text}: words as they arrive, NOT yet checked. The window shows them dimmed
+             until their sentence arrives; nothing that speaks may ever use a draft.
+  sentence   {type, id, n, text, unit, flagged, speak}
+             one checked unit: a sentence, a list item or a whole code block (unit "code"). It
+             replaces the same text's draft.
+             flagged: core/claims.py found an action claim no tool performed; show it as a
+             warning, never as plain text. speak: false for flagged units and code (voice skips them)
+  done       {type, id, result, brain, model, tokens_in, tokens_out, cost_eur, estimated, seconds,
+              first_seconds, stop_seconds, sentences, flagged, words, words_per_second, notes,
+              warning, sources, error}
+             the receipt (model id read from the reply, law 2). result: completed | stopped (stand
+             down) | cancelled (a newer message) | error
+  answer     a whole reply at once; only from a router that can't stream
+Voice (Phase 2.2) takes sentence messages with speak=true only, in order, pipelined: while one
+is spoken the next is being written and checked. It flows without gaps while words_per_second
+stays above speaking speed (about 2.5 words a second).
+A newer "ask" while a reply is streaming cancels that reply the way stand-down does: the
+connection to the brain is closed, so it stops generating.
 
 The galaxy (core/galaxy.py). Neither galaxy message ever carries note text:
   galaxy     {type, view, stars: [{id, title, tag, folder, x, y, size, ring, link}]}
@@ -53,7 +75,7 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 from core import galaxy, memory, selftest
-from core.brains import TAGS
+from core.brains import TAGS, StreamHandle
 from core.killswitch import HOTKEY_LABEL, KillSwitch, heard
 from core.meter import MeterError
 
@@ -88,6 +110,8 @@ class Core:
         self.view = "personal"  # the window's conversation tag: decides which stars it may see
         self._galaxy_sent = None  # (view, signature) of the last galaxy message
         self._ask_id = None  # the question being answered, for the recall message
+        self._stream: StreamHandle | None = None  # the reply streaming now, if any
+        self._stream_done: asyncio.Event | None = None
         self.history: list[tuple[str, dict]] = []  # (tag, message), memory only
         self.asking = False
         self.acting = 0
@@ -189,9 +213,19 @@ class Core:
             kind, body = command
             await (self.remember(body, tag, ask_id) if kind == "remember" else self.forget(body, tag, ask_id))
             return
+        if self.asking and self._stream is not None:
+            # A newer message cancels the reply still streaming (voice interrupts build on this).
+            self._stream.cancel("cancelled")
+            try:
+                await asyncio.wait_for(self._stream_done.wait(), 5)
+            except asyncio.TimeoutError:
+                pass
         if self.asking:
             self.emit({"type": "refusal", "id": ask_id, "notes": [],
                        "text": "I'm still answering your last message. Say \"stand down\" to drop it."})
+            return
+        if hasattr(self.router, "ask_stream"):
+            await self._ask_streamed(text, tag, ask_id)
             return
         self.asking = True
         self._ask_id = ask_id
@@ -218,6 +252,57 @@ class Core:
         self.emit(self.meter_message())
         self.send_status()
         await self.send_galaxy()  # recall re-reads edited notes, so the sky may have changed
+
+    async def _ask_streamed(self, text: str, tag: str, ask_id) -> None:
+        handle = StreamHandle()
+        done = asyncio.Event()
+        self.asking, self._ask_id, self._stream, self._stream_done = True, ask_id, handle, done
+        started = {"yes": False}
+        self.send_status()
+
+        def on_event(e: dict) -> None:  # the router's worker thread; emit is thread-safe
+            if e["kind"] == "start":
+                started["yes"] = True
+                self.emit({"type": "stream", "id": ask_id, "brain": e["brain"]})
+            elif e["kind"] == "draft":
+                self.emit({"type": "draft", "id": ask_id, "text": e["text"]})
+            elif e["kind"] == "sentence":
+                self.emit({"type": "sentence", "id": ask_id, "n": e["n"], "text": e["text"], "unit": e["unit"],
+                           "flagged": e["flagged"], "speak": e["speak"]})
+
+        try:
+            answer = await asyncio.to_thread(self.router.ask_stream, text, tag, None, self.history_for(tag),
+                                             0, on_event, handle)
+        finally:
+            self.asking, self._ask_id, self._stream = False, None, None
+            done.set()
+        rc = answer.receipt
+        if rc is None and not started["yes"]:
+            self.emit({"type": "refusal", "id": ask_id, "text": answer.refusal or "No answer.",
+                       "notes": list(answer.notes)})
+        else:
+            said = rc.text if rc is not None else ""
+            if said.strip():
+                if answer.warning:
+                    said += f"\n[{answer.warning}]"
+                if answer.ended != "completed":
+                    said += f"\n[{answer.ended} before the end]"
+                # Kept under the raised tag if notes were used, so it never rides with a less private question.
+                self._remember(answer.tag or tag, answer.question or text, said)
+            result = "error" if rc is None else answer.ended
+            # brain and model come from the receipt; the model id is the one in the reply (law 2).
+            self.emit({"type": "done", "id": ask_id, "result": result,
+                       "brain": rc.brain if rc else None, "model": (rc.model or None) if rc else None,
+                       "tokens_in": rc.tokens_in if rc else 0, "tokens_out": rc.tokens_out if rc else 0,
+                       "cost_eur": rc.cost_eur if rc else 0.0, "estimated": bool(rc and rc.estimated),
+                       "seconds": rc.seconds if rc else 0.0, "first_seconds": answer.first_seconds,
+                       "stop_seconds": answer.stop_seconds, "sentences": answer.sentences,
+                       "words": answer.words, "words_per_second": answer.words_per_second,
+                       "flagged": answer.flagged, "notes": list(answer.notes), "warning": answer.warning,
+                       "sources": list(answer.sources), "error": answer.refusal if rc is None else None})
+        self.emit(self.meter_message())
+        self.send_status()
+        await self.send_galaxy()
 
     # -- the galaxy --------------------------------------------------------
 

@@ -163,10 +163,11 @@ def test_the_ids_in_a_recall_message_match_the_answers_sources(tmp_path, vault):
     core, sent, _, _, _ = core_for(tmp_path, vault)
     asyncio.run(core.ask("which router is in the hall, and what is the gaming tower called?", "personal", 5))
     (rec,) = [m for m in sent if m["type"] == "recall"]
-    (ans,) = [m for m in sent if m["type"] == "answer"]
-    assert rec["id"] == ans["id"] == 5
+    (ans,) = [m for m in sent if m["type"] == "done"]
+    (first,) = [m for m in sent if m["type"] == "sentence"][:1]
+    assert rec["id"] == ans["id"] == first["id"] == 5
     assert [s["id"] for s in rec["stars"]] == [s["id"] for s in ans["sources"]] and rec["stars"]
-    assert sent.index(rec) < sent.index(ans)  # the stars light before the answer arrives
+    assert sent.index(rec) < sent.index(first)  # the stars light before the first sentence arrives
 
 
 def test_the_core_sends_the_sky_for_the_views_tag_and_after_changes(tmp_path, vault):
