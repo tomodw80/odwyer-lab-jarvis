@@ -529,6 +529,7 @@ def test_example_config_local_brain_is_gemma_e2b_on_the_cpu():
     assert local.model == "gemma4:e2b" and local.fallback_model is None
     assert dict(local.options) == {"num_gpu": 0, "num_ctx": 4096}
     assert local.is_local and "work" in local.allowed_tags
+    assert not local.tools_allowed  # until it scores 3/4 on bench_tools (1/4 on 2026-11-29)
 
 
 def test_ping_fails_when_configured_fallback_is_missing():

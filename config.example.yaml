@@ -44,7 +44,9 @@ brains:
     model: gemma4:e2b
     key_name: none
     allowed_tags: [public, personal, work]
-    tools_allowed: true
+    # Off until gemma4:e2b scores at least 3/4 on scripts/bench_tools.py (it scored 1/4 on
+    # 2026-11-29: no tool calls, and it said "I shall set the timer" instead).
+    tools_allowed: false
     think: false
     options: {num_gpu: 0, num_ctx: 4096}
     price_usd_per_mtok: {in: 0, out: 0}
