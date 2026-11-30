@@ -5,6 +5,7 @@ Order of decisions for every request:
   2. Tom's explicit choice ("use the smart brain", or --brain) wins; otherwise the boot brain.
   3. Privacy (law 8): work never leaves the machine; a brain only sees tags in its allowed_tags;
      personal goes to a cloud brain only if privacy.personal_allowed_cloud_brains names it.
+     An Ollama brain on any other host (a GPU box at home) counts as off the machine: same rules.
   4. A brain whose model wasn't on the live list is unavailable, never swapped (law 3).
   5. Spend: past monthly_spend_limit_eur, cloud is refused and the local brain answers.
 The model never sees or influences any of this.
@@ -97,6 +98,7 @@ class Router:
     def _privacy_refusal(self, brain: Brain, tag: str) -> str | None:
         if tag == "work" and not brain.is_local:
             return f"Refused: work content never leaves this machine, so {brain.name} can't have it (law 8)."
+        # The checks below lean on config; the one above leans only on where the brain lives.
         if tag not in brain.allowed_tags:
             return (
                 f"Refused: {brain.name} isn't allowed {tag} content "
@@ -125,6 +127,9 @@ class Router:
         if wanted:
             brain = self.shelf.get(wanted) or self.shelf.find(wanted)
             if brain is None:
+                off = self.shelf.find_disabled(wanted)
+                if off is not None:
+                    return Route(None, f"Refused: the {off.name} brain is switched off in config.yaml.")
                 return Route(None, f"Refused: there's no brain called '{wanted}' on the shelf.")
         else:
             brain = self.shelf.boot
@@ -134,7 +139,7 @@ class Router:
             return Route(None, refusal)
 
         notes = []
-        if not brain.is_local:
+        if brain.provider != "ollama":  # Ollama brains are free wherever they run; only paid ones count
             try:
                 over = self.meter.over_limit()
                 reason = (

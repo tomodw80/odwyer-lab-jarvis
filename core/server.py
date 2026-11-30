@@ -569,11 +569,11 @@ def build():
               for name, st in statuses.items()}
     core = Core(router, gate, meter, SWITCH, audit=audit, hotkey=hotkey, brains=brains, vault=vault)
     router.recall = core.watch_recall(router.recall)
-    local = [b for b in shelf.brains.values() if b.is_local and statuses[b.name].ok]
+    local, warm = startup_brains(shelf, statuses)
 
     def warm_job() -> list[dict]:
         loaded = []
-        for b in local:
+        for b in warm:
             started = time.perf_counter()
             model = warm_up(b, statuses[b.name])
             seconds = round(time.perf_counter() - started, 1)
@@ -589,9 +589,17 @@ def build():
                 _audit_brain(audit, b.name, model, "released", 0.0)
         return out
 
-    core.warm_job = warm_job if local else None
+    core.warm_job = warm_job if warm else None
     core.release_job = release_job if local else None
     return core
+
+
+def startup_brains(shelf, statuses) -> tuple[list, list]:
+    """(local brains, the ones to load at startup). Only the boot brain is loaded: other local
+    brains (qwen on the laptop) cost RAM the laptop doesn't have, so they load only when Tom asks
+    for one by name. All local brains are released on Quit, in case one was used."""
+    local = [b for b in shelf.brains.values() if b.is_local and statuses[b.name].ok]
+    return local, [b for b in local if b.name == shelf.boot_brain]
 
 
 def _audit_brain(audit, brain: str, model: str, result: str, seconds: float) -> None:
