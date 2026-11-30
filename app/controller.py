@@ -23,7 +23,11 @@ SELFTEST_COMMAND = "/selftest"
 
 class Controller(QObject):
     status = Signal(str, bool)  # state (starting/idle/thinking/acting/waiting/offline), stood down?
-    answer = Signal(dict)
+    answer = Signal(dict)  # a whole reply at once (a router that can't stream)
+    stream_started = Signal(dict)  # a reply has started: {id, brain}
+    draft = Signal(dict)  # words as they arrive, not yet checked (shown dimmed, never spoken)
+    sentence = Signal(dict)  # one checked sentence, list item or code block
+    done = Signal(dict)  # the reply ended: the receipt, and how it ended
     refusal = Signal(dict)
     notice = Signal(str, str)  # text, kind: info | ok | warn | stop
     approval = Signal(dict)
@@ -161,6 +165,14 @@ class Controller(QObject):
             self._set_state(str(msg.get("state") or "idle"))
         elif kind == "answer":
             self.answer.emit(msg)
+        elif kind == "stream":
+            self.stream_started.emit(msg)
+        elif kind == "draft":
+            self.draft.emit(msg)
+        elif kind == "sentence":
+            self.sentence.emit(msg)
+        elif kind == "done":
+            self.done.emit(msg)
         elif kind == "refusal":
             self.refusal.emit(msg)
         elif kind == "approval":

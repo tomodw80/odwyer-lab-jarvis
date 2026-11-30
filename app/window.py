@@ -8,6 +8,8 @@ draw buttons, links or images of its own into the window (law 4).
 
 from __future__ import annotations
 
+import html
+
 from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow, QPlainTextEdit, QProgressBar,
@@ -19,7 +21,7 @@ from PySide6.QtGui import QFont, QFontMetrics, QKeySequence, QShortcut
 from app.galaxy import GalaxyView
 
 from app.style import (
-    BASE_PT, JARVIS_BUBBLE_CHARS, STATE_COLOURS, TAG_COLOURS, TOM_BUBBLE_CHARS, make_icon,
+    BASE_PT, JARVIS_BUBBLE_CHARS, MUTED, STATE_COLOURS, TAG_COLOURS, TOM_BUBBLE_CHARS, make_icon,
 )
 from core.brains import TAGS
 
@@ -77,6 +79,182 @@ class Bubble(QFrame):
         self.cap = _chars_wide(TOM_BUBBLE_CHARS if who == "tom" else JARVIS_BUBBLE_CHARS, fm)
         self._want = min(self.cap, natural)
         self.setMaximumWidth(self.cap)
+
+    def sizeHint(self):  # noqa: N802 - Qt name
+        hint = super().sizeHint()
+        hint.setWidth(self._want)
+        return hint
+
+
+class StreamBubble(QFrame):
+    """Jarvis's reply as it streams in.
+
+    A typing indicator until the first words arrive. Then words appear as they are written,
+    dimmed, because nothing has checked them yet. When a sentence completes and passes the claims
+    check (law 1) it turns normal. One that fails turns into a red flagged line the moment it
+    completes, and is never shown as plain text after that. Code blocks become one block when
+    they close. The meta line names the brain at once and becomes the receipt when the reply ends.
+
+    Text is HTML-escaped before it is drawn, so a reply can never inject markup (law 4).
+    """
+
+    DOTS = ("●", "● ●", "● ● ●")
+
+    def __init__(self, brain: str):
+        super().__init__()
+        self.setObjectName("bubble_jarvis")
+        self.lay = QVBoxLayout(self)
+        self.lay.setContentsMargins(12, 8, 12, 8)
+        self.lay.setSpacing(4)
+        self.typing = _label(self.DOTS[-1], "typing")
+        self.typing.setToolTip(f"{brain} is writing")
+        self.lay.addWidget(self.typing)
+        self.meta = _label(f"{brain} · answering…", "meta", selectable=True)
+        self.lay.addWidget(self.meta)
+        self.segments: list[list] = []  # [kind, label, checked raw text]; kind: text | flagged | code
+        self.draft = ""  # words written but not yet checked: shown dimmed, never spoken
+        self.flagged = 0
+        self.finished = False
+        self._tick = 0
+        self._timer = QTimer(self, interval=400)
+        self._timer.timeout.connect(self._animate)
+        self._timer.start()
+        self.body = self.typing  # tests and screenshots read .body like a Bubble's
+        self.typing.ensurePolished()
+        fm = self.typing.fontMetrics()
+        self.cap = _chars_wide(JARVIS_BUBBLE_CHARS, fm)
+        self.setMaximumWidth(self.cap)
+        self._want = fm.horizontalAdvance(self.meta.text()) + 40
+
+    # -- incoming ------------------------------------------------------------
+
+    def add_draft(self, text: str) -> None:
+        """Unchecked words, as they arrive."""
+        if self.finished or not text:
+            return
+        self._drop_typing()
+        self.draft += text
+        self._render_tail()
+
+    def add(self, msg: dict) -> None:
+        """A checked unit: it replaces the same text at the front of the draft."""
+        text, unit = str(msg.get("text") or ""), str(msg.get("unit") or "text")
+        self._drop_typing()
+        self.draft = self.draft[len(text):] if self.draft.startswith(text) else ""
+        if msg.get("flagged") or unit == "code":
+            self._close_open_text()
+            if msg.get("flagged"):
+                self.flagged += 1
+                lab = _label(f"⚠ {text.strip()}  (No action was taken: no tool ran.)", "flagged", selectable=True)
+                lab.setToolTip("This sentence claims something happened that no tool did, so it isn't true.")
+                self._insert("flagged", lab, text)
+            else:
+                self._insert("code", _label(text.strip("\n"), "code", selectable=True), text)
+        else:
+            self._open_text()[2] += text
+        self._render_tail()
+
+    def finish(self, meta: str) -> None:
+        self.finished = True
+        self._timer.stop()
+        self.draft = ""  # anything never checked is not left on screen as if it were said
+        if self.typing is not None and not self.segments:
+            self.typing.setText("(no words before it ended)")
+        self._render_tail()
+        self.meta.setText(meta)
+        self._measure()
+
+    # -- reading it back -------------------------------------------------------
+
+    def text(self) -> str:
+        """Everything checked and shown, as plain text (flagged lines marked)."""
+        return "".join(raw if k != "flagged" else f"⚠ {raw}" for k, _, raw in self.segments).strip()
+
+    def draft_text(self) -> str:
+        return self.draft
+
+    # -- internals ---------------------------------------------------------------
+
+    def _animate(self) -> None:
+        self._tick = (self._tick + 1) % len(self.DOTS)
+        if self.typing is not None:
+            self.typing.setText(self.DOTS[self._tick])
+
+    def _drop_typing(self) -> None:
+        if self.typing is not None:
+            self._timer.stop()
+            self.lay.removeWidget(self.typing)
+            self.typing.deleteLater()
+            self.typing = None
+
+    def _insert(self, kind: str, lab: QLabel, raw: str) -> list:
+        self.lay.insertWidget(self.lay.indexOf(self.meta), lab)
+        seg = [kind, lab, raw]
+        self.segments.append(seg)
+        return seg
+
+    def _open_text(self) -> list:
+        """The text run new words join: the last segment, or a fresh one after a flagged line or code."""
+        if self.segments and self.segments[-1][0] == "text":
+            return self.segments[-1]
+        lab = QLabel()
+        lab.setObjectName("body")
+        lab.setTextFormat(Qt.TextFormat.RichText)
+        lab.setWordWrap(True)
+        lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        seg = self._insert("text", lab, "")
+        self.body = lab
+        return seg
+
+    def _close_open_text(self) -> None:
+        """Before a flagged line or code block: the open run keeps only its checked words."""
+        if self.segments and self.segments[-1][0] == "text":
+            seg = self.segments[-1]
+            if seg[2].strip():
+                self._render(seg, "")
+            else:  # it only ever held draft words, which are now the flagged sentence or the code
+                self.lay.removeWidget(seg[1])
+                seg[1].deleteLater()
+                self.segments.pop()
+
+    def _render_tail(self) -> None:
+        if self.draft.strip():
+            self._render(self._open_text(), self.draft)
+        elif self.segments and self.segments[-1][0] == "text":
+            seg = self.segments[-1]
+            if seg[2].strip():
+                self._render(seg, "")
+            else:
+                self.lay.removeWidget(seg[1])
+                seg[1].deleteLater()
+                self.segments.pop()
+        self._measure()
+
+    def _render(self, seg: list, draft: str) -> None:
+        checked = seg[2]
+        if seg is self.segments[0] or not any(s[0] == "text" for s in self.segments[:self.segments.index(seg)]):
+            if checked.strip():
+                checked = checked.lstrip()
+            else:
+                checked, draft = "", draft.lstrip()
+        if draft.strip():
+            draft = draft.rstrip()
+        else:
+            checked, draft = checked.rstrip(), ""
+
+        def esc(t: str) -> str:
+            return html.escape(t).replace("\n", "<br>")
+
+        dim = f'<span style="color:{MUTED};">{esc(draft)}</span>' if draft else ""
+        seg[1].setText(f'<span style="white-space:pre-wrap;">{esc(checked)}{dim}</span>')
+
+    def _measure(self) -> None:
+        fm = self.meta.fontMetrics()
+        lines = [ln for _, _, raw in self.segments for ln in raw.splitlines()]
+        lines += self.draft.splitlines() + [self.meta.text()]
+        natural = max(fm.horizontalAdvance(ln) for ln in lines) + 40
+        self._want = min(self.cap, max(self._want, natural))
+        self.updateGeometry()
 
     def sizeHint(self):  # noqa: N802 - Qt name
         hint = super().sizeHint()
@@ -205,6 +383,7 @@ class MainWindow(QMainWindow):
         self.controller = controller
         self.settings = settings if settings is not None else QSettings("Jarvis", "Jarvis")
         self.cards: dict[str, ApprovalCard] = {}
+        self.streams: dict = {}  # reply id -> its StreamBubble, while it streams
         self.setWindowTitle("Jarvis")
         self.setWindowIcon(make_icon())
         self.resize(1180, 720)
@@ -337,6 +516,10 @@ class MainWindow(QMainWindow):
 
         controller.status.connect(self.show_status)
         controller.answer.connect(self.show_answer)
+        controller.stream_started.connect(self.start_reply)
+        controller.draft.connect(self.add_draft)
+        controller.sentence.connect(self.add_sentence)
+        controller.done.connect(self.finish_reply)
         controller.refusal.connect(self.show_refusal)
         controller.notice.connect(self.add_notice)
         controller.approval.connect(self.add_card)
@@ -451,6 +634,63 @@ class MainWindow(QMainWindow):
             self.add_notice(str(note), "warn")
         if msg.get("warning"):
             # Law 1: the reply claims an action no tool carried out. Last, in red, so it's seen.
+            self.add_notice("⚠ " + str(msg["warning"]), "stop")
+
+    # -- a reply streaming in ------------------------------------------------
+
+    def start_reply(self, msg: dict) -> None:
+        """The brain call has begun: a bubble with a typing indicator, and the brain's name at once."""
+        brain = str(msg.get("brain") or "?")
+        bubble = StreamBubble(brain)
+        self.streams[msg.get("id")] = bubble
+        self.badge.setText(f"{brain} · answering…")  # the model id waits for the reply's receipt (law 2)
+        self._add(bubble)
+
+    def add_draft(self, msg: dict) -> None:
+        bubble = self.streams.get(msg.get("id"))
+        if bubble is not None:
+            bubble.add_draft(str(msg.get("text") or ""))
+            if self._follow:
+                QTimer.singleShot(0, self._to_bottom)
+
+    def add_sentence(self, msg: dict) -> None:
+        bubble = self.streams.get(msg.get("id"))
+        if bubble is None:
+            return
+        bubble.add(msg)
+        if self._follow:
+            QTimer.singleShot(0, self._to_bottom)
+
+    def finish_reply(self, msg: dict) -> None:
+        bubble = self.streams.pop(msg.get("id"), None)
+        brain, model = msg.get("brain") or "?", msg.get("model")
+        result = str(msg.get("result") or "completed")
+        if model:
+            self.badge.setText(f"{brain} · {model}")  # law 2: the model id read from the reply
+        meta = f"{brain} · {model or 'no model id (stopped before the reply began)'} · " \
+               f"{float(msg.get('seconds') or 0):.1f} s"
+        if msg.get("cost_eur"):
+            meta += f" · EUR {float(msg['cost_eur']):.4f}" + (" (estimated, stopped early)" if msg.get("estimated") else "")
+        if result == "stopped":
+            meta += " · stopped"
+        elif result == "cancelled":
+            meta += " · cancelled: you sent a new message"
+        elif result == "error":
+            meta += " · didn't finish"
+        if bubble is not None:
+            bubble.finish(meta)
+        self.galaxy.answered(msg.get("id"))
+        sources = msg.get("sources") or []
+        if sources:
+            row = SourcesRow(sources)
+            row.pulse.connect(self.galaxy.pulse)
+            self._add(row, "center")
+        if msg.get("error"):
+            self.add_notice(str(msg["error"]), "warn")
+        for note in msg.get("notes") or []:
+            self.add_notice(str(note), "warn")
+        if msg.get("warning"):
+            # Law 1, whole-reply check: last, in red, so it's seen.
             self.add_notice("⚠ " + str(msg["warning"]), "stop")
 
     def show_refusal(self, msg: dict) -> None:

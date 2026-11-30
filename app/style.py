@@ -53,6 +53,11 @@ QFrame#bubble_jarvis {{ background: {PANEL}; border: 1px solid {LINE}; border-ra
 QFrame#bubble_refusal {{ background: #2e2618; border: 1px solid #5a4a2a; border-radius: 10px; }}
 QLabel#body {{ font-size: {BASE_PT}pt; }}
 QLabel#meta {{ color: {MUTED}; font-size: {SMALL_PT}pt; }}
+QLabel#typing {{ color: {MUTED}; font-size: {STRONG_PT}pt; font-weight: 600; }}
+QLabel#flagged {{ color: {RED}; background: #3a1f24; border-left: 3px solid {RED}; padding: 3px 7px;
+                 font-size: {BASE_PT}pt; }}
+QLabel#code {{ background: {BG}; border: 1px solid {LINE}; border-radius: 6px; padding: 6px 8px;
+              font-family: "Cascadia Mono", "Consolas", monospace; font-size: {SMALL_PT}pt; }}
 QLabel#notice_info {{ color: {MUTED}; font-size: {SMALL_PT}pt; }}
 QLabel#notice_warn {{ color: {AMBER}; font-size: {SMALL_PT}pt; }}
 QLabel#notice_stop {{ color: {RED}; font-size: {STRONG_PT}pt; font-weight: 600; }}

@@ -439,3 +439,163 @@ def test_core_notices_reach_the_window(ui):
     link, _, win, _ = ui
     link.message.emit({"type": "notice", "kind": "info", "text": "Memory ready: 4 note(s), 51 chunk(s)."})
     assert "Memory ready: 4 note(s), 51 chunk(s)." in _notices(win)
+
+
+# ---------------------------------------------------------------- replies streaming in (Prompt 2.1)
+
+
+def _stream(link, *sentences, brain="local", rid=7):
+    link.message.emit({"type": "stream", "id": rid, "brain": brain})
+    for n, s in enumerate(sentences, 1):
+        msg = {"type": "sentence", "id": rid, "n": n, "unit": "text", "flagged": False, "speak": True}
+        msg.update(s if isinstance(s, dict) else {"text": s})
+        link.message.emit(msg)
+
+
+def _done(link, rid=7, **kw):
+    msg = {"type": "done", "id": rid, "result": "completed", "brain": "local", "model": "gemma4:e2b",
+           "tokens_in": 10, "tokens_out": 5, "cost_eur": 0.0, "estimated": False, "seconds": 2.4,
+           "first_seconds": 0.6, "stop_seconds": None, "sentences": 2, "flagged": 0, "notes": [],
+           "warning": None, "sources": [], "error": None}
+    msg.update(kw)
+    link.message.emit(msg)
+
+
+def test_typing_indicator_until_the_first_sentence_and_brain_name_at_once(ui):
+    from app.window import StreamBubble
+    link, _, win, _ = ui
+    _stream(link)
+    (bubble,) = win.findChildren(StreamBubble)
+    assert bubble.typing is not None and bubble.typing.text().startswith("●")
+    assert bubble.meta.text() == "local · answering…" and win.badge.text() == "local · answering…"
+    link.message.emit({"type": "sentence", "id": 7, "n": 1, "text": "Good morning, sir. ", "unit": "text",
+                       "flagged": False, "speak": True})
+    assert bubble.typing is None and bubble.text() == "Good morning, sir."
+
+
+def test_sentences_fill_the_same_bubble_then_the_receipt_completes_it(ui):
+    from app.window import StreamBubble
+    link, _, win, _ = ui
+    _stream(link, "First. ", "Second.")
+    _done(link)
+    (bubble,) = win.findChildren(StreamBubble)  # one bubble, not one per sentence
+    assert bubble.text() == "First. Second." and bubble.finished
+    assert bubble.meta.text() == "local · gemma4:e2b · 2.4 s"
+    assert win.badge.text() == "local · gemma4:e2b"  # law 2: the model id from the reply
+
+
+def test_a_flagged_sentence_is_never_shown_as_plain_text(ui):
+    from app.window import StreamBubble
+    link, _, win, _ = ui
+    _stream(link, "Right away. ", {"text": "I've set a timer. ", "flagged": True, "speak": False}, "Enjoy.")
+    (bubble,) = win.findChildren(StreamBubble)
+    kinds = [(k, lab.objectName()) for k, lab, _ in bubble.segments]
+    assert kinds == [("text", "body"), ("flagged", "flagged"), ("text", "body")]
+    plain = " ".join(lab.text() for k, lab, _ in bubble.segments if k == "text")
+    assert "timer" not in plain
+    flagged = bubble.segments[1][1].text()
+    assert flagged.startswith("⚠ I've set a timer.") and "no tool ran" in flagged
+
+
+def test_code_arrives_as_one_block(ui):
+    from app.window import StreamBubble
+    link, _, win, _ = ui
+    _stream(link, "Try:\n", {"text": "```py\nx = 1\n```\n", "unit": "code", "speak": False})
+    (bubble,) = win.findChildren(StreamBubble)
+    assert bubble.segments[-1][0] == "code" and bubble.segments[-1][1].text() == "```py\nx = 1\n```"
+
+
+def test_a_stopped_reply_says_so_and_cost_is_marked_estimated(ui):
+    from app.window import StreamBubble
+    link, _, win, _ = ui
+    _stream(link, "Once upon a time. ", brain="cloud_smart")
+    _done(link, result="stopped", brain="cloud_smart", model="claude-opus-5-5", cost_eur=0.0123, estimated=True)
+    (bubble,) = win.findChildren(StreamBubble)
+    assert bubble.meta.text().endswith("EUR 0.0123 (estimated, stopped early) · stopped")
+
+
+def test_a_cancelled_reply_says_why(ui):
+    from app.window import StreamBubble
+    link, _, win, _ = ui
+    _stream(link, "Long story. ")
+    _done(link, result="cancelled")
+    (bubble,) = win.findChildren(StreamBubble)
+    assert bubble.meta.text().endswith("cancelled: you sent a new message")
+
+
+def test_the_galaxy_glow_ends_with_the_reply(ui, monkeypatch):
+    link, _, win, _ = ui
+    ended = []
+    monkeypatch.setattr(win.galaxy, "answered", ended.append)
+    _stream(link, "Lit. ")
+    assert ended == []  # still glowing while the reply streams
+    _done(link)
+    assert ended == [7]
+
+
+# ---------------------------------------------------------------- drafts: words dimmed until checked
+
+
+def _draft(link, text, rid=7):
+    link.message.emit({"type": "draft", "id": rid, "text": text})
+
+
+def _sentence(link, text, rid=7, **kw):
+    msg = {"type": "sentence", "id": rid, "n": 1, "text": text, "unit": "text", "flagged": False, "speak": True}
+    msg.update(kw)
+    link.message.emit(msg)
+
+
+def test_words_show_dimmed_until_their_sentence_is_checked(ui):
+    from app.style import MUTED
+    from app.window import StreamBubble
+    link, _, win, _ = ui
+    _stream(link)
+    (bubble,) = win.findChildren(StreamBubble)
+    _draft(link, "Good morn")
+    assert bubble.typing is None  # the indicator goes with the first word
+    label = bubble.segments[-1][1]
+    assert f'color:{MUTED};">Good morn</span>' in label.text() and bubble.text() == ""
+    _draft(link, "ing, sir. It's")
+    _sentence(link, "Good morning, sir. ")
+    shown = label.text()
+    assert "Good morning, sir. " in shown and f'color:{MUTED};">It&#x27;s</span>' in shown
+    assert bubble.text() == "Good morning, sir." and bubble.draft_text() == "It's"
+
+
+def test_a_sentence_that_fails_turns_flagged_the_moment_it_completes(ui):
+    from app.window import StreamBubble
+    link, _, win, _ = ui
+    _stream(link)
+    (bubble,) = win.findChildren(StreamBubble)
+    _draft(link, "Right. ")
+    _sentence(link, "Right. ")
+    _draft(link, "I've set a timer. Enjoy")
+    _sentence(link, "I've set a timer. ", flagged=True, speak=False)
+    kinds = [k for k, _, _ in bubble.segments]
+    assert kinds == ["flagged"] or kinds[:2] == ["text", "flagged"]
+    plain = [lab.text() for k, lab, _ in bubble.segments if k == "text"]
+    assert not any("timer" in t for t in plain)  # never left as ordinary text
+    assert bubble.segments[-1][0] == "text" and "Enjoy" in bubble.segments[-1][1].text()  # the draft moves on
+
+
+def test_draft_text_is_escaped_never_rendered_as_markup(ui):
+    from app.window import StreamBubble
+    link, _, win, _ = ui
+    _stream(link)
+    _draft(link, "<b>bold</b> <img src='http://x/y.png'>")
+    (bubble,) = win.findChildren(StreamBubble)
+    shown = bubble.segments[-1][1].text()
+    assert "<b>" not in shown and "<img" not in shown and "&lt;b&gt;bold&lt;/b&gt;" in shown
+
+
+def test_unchecked_words_are_not_left_on_screen_when_the_reply_ends(ui):
+    from app.window import StreamBubble
+    link, _, win, _ = ui
+    _stream(link)
+    _draft(link, "Checked. Never fini")
+    _sentence(link, "Checked. ")
+    _done(link, result="stopped")
+    (bubble,) = win.findChildren(StreamBubble)
+    assert bubble.text() == "Checked." and bubble.draft_text() == ""
+    assert "Never" not in bubble.segments[-1][1].text()
