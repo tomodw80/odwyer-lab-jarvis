@@ -128,7 +128,7 @@ def main():
     try:
         sys.path.insert(0, str(repo_dir))
         from core.config import load_config
-        from core.brains import load_shelf, verify_shelf, ping
+        from core.brains import check_options, load_shelf, verify_shelf, ping
         cfg = load_config(repo_dir / "config.yaml")
         if cfg.get("_migrated_from"):
             check(f"config.yaml is shape v{cfg['_migrated_from']}, migrated in memory; "
@@ -140,6 +140,17 @@ def main():
             ok, msg = ping(brain, statuses[name])
             p, f, w = check(f"Brain {msg}", ok)
             passed += p; failed += f; warned += w
+        # 5c. The local (boot) brain's load options suit its model. Reads the model's details
+        #     with /api/show; nothing is loaded and nothing is asked.
+        boot = shelf.boot
+        if statuses[boot.name].ok:
+            ok, msg = check_options(boot)
+        else:
+            ok, msg = False, f"{boot.name}: options not checked, the model isn't live"
+        p, f, w = check(f"Brain options {msg}", ok)
+        passed += p; failed += f; warned += w
+        for name in shelf.disabled:
+            print(f"  [OFF]  Brain {name}: switched off in config.yaml, not checked")
     except Exception as exc:
         p, f, w = check(f"Brain shelf loads ({type(exc).__name__}: {exc})", False)
         passed += p; failed += f; warned += w
